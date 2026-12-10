@@ -2,14 +2,15 @@
 
 The notebook calls these functions after saving each chart's inputs. To redraw from the saved inputs:
     python plot_figures.py                   # all charts
-    python plot_figures.py level1 homogeneity     # only these
+    python plot_figures.py level1 dag     # only these
 
 Charts (saved in figures/ as PNG and PDF):
     weekly_promo     share of first exits receiving a promotion within X_HOURS hours, by week ("Study design")
     reminder_delay   minutes from leaving the site to the next promotion, switch on, added to cart ("Study design")
     level1           success with and without a promotion, by period (Level 1)
     trend_fit        weekly success, the fitted trend with and without the reminder effect, main specification (Level 2)
-    homogeneity      2SLS effect within subgroups, test of equal effects (Level 3)
+    dag              causal diagram of the main IV model (needs no notebook inputs)
+    dag_given_w      the same diagram with W = (T, H) boxed (conditioned on) and their arrows faded
 """
 import json
 import os
@@ -20,8 +21,10 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.colors as mcolors
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+from matplotlib.patches import FancyArrowPatch
 import polars as pl
 
 from preprocess import PLOT_DATA
@@ -147,37 +150,68 @@ def trend_fit():
     save(fig, "trend_fit_t")
 
 
-def homogeneity():
-    tab, s = load("homogeneity")
-    rows = [("All customers", s["beta"], s["beta"] - 1.96 * s["se"], s["beta"] + 1.96 * s["se"], True)]
-    heads = []                                  # (row index, split label with p value)
-    for t in s["tests"]:
-        heads.append((len(rows), f"{t['split'][0].upper() + t['split'][1:]}  (p = {t['p']:.2f})"))
-        rows += [(r["group"], r["2SLS"], r["lo"], r["hi"], False)
-                 for r in tab.filter(pl.col("split") == t["split"]).iter_rows(named=True)]
-    ys, y = [], 0.0
-    for i, row in enumerate(rows):              # extra space above each split for its header
-        y += 2.2 if any(h == i for h, _ in heads) else 1.0
-        ys.append(y)
-    fig, ax = plt.subplots(figsize=(WIDTH, 0.22 * ys[-1] + 0.9))
-    ref_line(ax, 100 * s["beta"])
-    for (label, est, lo, hi, overall), y in zip(rows, ys):
-        ax.plot([100 * lo, 100 * hi], [y, y], color=BLUE, lw=1.5, solid_capstyle="butt")
-        ax.plot(100 * est, y, "D" if overall else "o", ms=6, color=BLUE, mec="white", mew=1)
-    for i, text in heads:
-        ax.text(0, ys[i] - 0.8, text, transform=ax.get_yaxis_transform(), ha="right", va="center",
-                fontsize=9, fontweight="bold")
-    ax.set_yticks(ys, [r[0] for r in rows])
-    ax.tick_params(axis="y", length=0)
-    ax.spines["left"].set_visible(False)
-    ax.set_ylim(ys[-1] + 0.7, 0.3)              # first row on top
-    ax.set_xlabel("Effect of a cart reminder on success (pp; 95% CI, SE clustered by year-week)")
-    ax.set_title("Effect of a cart reminder by customer subgroup")
-    ax.grid(axis="x")
-    save(fig, "homogeneity")
+def draw_dag(ax, nodes, edges, bidirected=(), labels=None, label_pos=None, node_size=8, fontsize=12, boxed=(), faded=0.3):
+    """Causal diagram in the style of the lecture slides: dot nodes with an italic label next to them, solid arrows
+    for directed edges, curved dashed double-headed arcs for unobserved confounding.
+    nodes: {name: (x, y)}; edges: [(a, b)] for a -> b; bidirected: [(a, b, rad)] for a <-> b, rad = curvature
+    (positive bends to the left of a -> b); labels: {name: LaTeX text}, default $name$;
+    label_pos: {name: (dx, dy)} label offset from the dot, default just below it;
+    boxed: nodes drawn inside a square (conditioned on); arrows leaving them are drawn in BLUE mixed with
+    white, keeping the share faded of the colour"""
+    labels, label_pos = labels or {}, label_pos or {}
+    s = node_size / 8                                         # arrows and line widths scale with the dots
+    light = mcolors.to_hex([faded * c + 1 - faded for c in mcolors.to_rgb(BLUE)])  # opaque, so heads don't overlap
+    box = 2.4 * node_size                                     # side of the square around a boxed node (points)
+    shrink = {n: (0.6 * box if n in boxed else 0.9 * node_size) for n in nodes}   # stop arrows before the node
+    for a, b in edges:
+        ax.add_patch(FancyArrowPatch(nodes[a], nodes[b], arrowstyle=f"-|>,head_length={6 * s},head_width={3 * s}",
+                                     color=light if a in boxed else BLUE, lw=1.4 * s,
+                                     shrinkA=shrink[a], shrinkB=shrink[b], zorder=1))
+    for a, b, rad in bidirected:
+        ax.add_patch(FancyArrowPatch(nodes[a], nodes[b], arrowstyle=f"<|-|>,head_length={5 * s},head_width={2.5 * s}",
+                                     connectionstyle=f"arc3,rad={rad}", color=BLUE, lw=1.2 * s, ls=(0, (3, 3)),
+                                     shrinkA=1.4 * shrink[a], shrinkB=1.4 * shrink[b], zorder=1))
+    for name, (x, y) in nodes.items():
+        ax.plot(x, y, "o", ms=node_size, color=BLUE, zorder=2)
+        if name in boxed:
+            ax.plot(x, y, "s", ms=box, mfc="none", mec=INK, mew=1.0 * s, zorder=2)
+        dx, dy = label_pos.get(name, (0, -0.2))
+        ax.text(x + dx, y + dy, labels.get(name, f"${name}$"), ha="center", va="center", fontsize=fontsize, zorder=3)
+    ax.set_aspect("equal")
+    ax.axis("off")
+    xs, ys = zip(*nodes.values())
+    ax.set_xlim(min(xs) - 0.35, max(xs) + 0.35)
+    pad = 0.65 if boxed else 0.4                              # room for labels pushed out by the boxes
+    ax.set_ylim(min(ys) - pad, max(ys) + pad)
 
 
-CHARTS = {f.__name__: f for f in [weekly_promo, reminder_delay, level1, trend_fit, homogeneity]}
+# Edges of the notebook's linear SCM: X <- pi Z + gamma_X W + lambda_X U_XY + U_X, Y <- beta X + gamma_Y W + lambda_Y U_XY + U_Y,
+# W = (T, H); the switch Z is set by calendar time T
+DAG_NODES = {"Z": (0, 0), "X": (1.6, 0), "Y": (3.2, 0), "T": (1.6, 1.3), "H": (2.4, -1.3)}
+DAG_EDGES = [("T", "Z"), ("Z", "X"), ("X", "Y"), ("T", "X"), ("T", "Y"), ("H", "X"), ("H", "Y")]
+
+
+def _dag(name, boxed=(), label_pos=None):
+    label_pos = label_pos or {"T": (0, 0.2), "Z": (-0.2, 0), "X": (-0.15, -0.2), "Y": (0.22, 0), "H": (0, -0.22)}
+    with plt.rc_context({"mathtext.fontset": "stix"}):        # Times-like italic labels, as on the slides
+        fig, ax = plt.subplots(figsize=(2.6, 2.2))
+        draw_dag(ax, DAG_NODES, DAG_EDGES, bidirected=[("X", "Y", 0.25)], node_size=6, fontsize=10,
+                 boxed=boxed, label_pos=label_pos)
+        save(fig, name)
+
+
+def dag():
+    """Causal diagram of the main model"""
+    _dag("dag")
+
+
+def dag_given_w():
+    """Same diagram with W = (T, H) conditioned on: T and H boxed, their arrows faded"""
+    _dag("dag_given_w", boxed=("T", "H"),
+         label_pos={"T": (0, 0.42), "Z": (-0.2, 0), "X": (-0.15, -0.2), "Y": (0.22, 0), "H": (0, -0.44)})
+
+
+CHARTS = {f.__name__: f for f in [weekly_promo, reminder_delay, level1, trend_fit, dag, dag_given_w]}
 
 if __name__ == "__main__":
     os.makedirs(FIG_DIR, exist_ok=True)

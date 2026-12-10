@@ -183,11 +183,11 @@ def subgroup_tsls(df, splits):
     the subgroup effects are equal. splits = {split name: polars expression giving each row's subgroup label}.
     Estimating the subgroups jointly gives the same estimates as separate tsls() runs, plus their covariance
     (SEs clustered by ISO year-week, so subgroups sharing a week are not treated as independent).
-    Returns (table: one row per subgroup, tests: one row per split)"""
+    Returns one row per subgroup; p_equal (the split's Wald test) is repeated on every row of the split"""
     C = controls(df)
     Y, X, Z = (df[c].cast(pl.Float64).to_numpy() for c in ("Y", "X", "Z"))
     weeks = (df["year"] * 100 + df["week"]).to_numpy()
-    rows, tests = [], []
+    rows = []
     for split, expr in splits.items():
         g = df.select(expr.alias("g"))["g"]
         labels = sorted(g.unique().to_list())
@@ -202,15 +202,14 @@ def subgroup_tsls(df, splits):
         V = A @ cluster_meat(Dhat * (Y - D @ b)[:, None], weeks) @ A
         k = len(labels)
         b, V = b[:k], V[:k, :k]
+        R = np.column_stack([np.eye(k - 1), -np.ones(k - 1)])     # effects equal across subgroups
+        d = R @ b
+        p_equal = float(stats.chi2.sf(d @ np.linalg.solve(R @ V @ R.T, d), k - 1))
         for j, l in enumerate(labels):
             se = np.sqrt(V[j, j])
             rows.append({"split": split, "group": str(l), "n": int(G[:, j].sum()), "first_stage": fs[j],
-                         "2SLS": b[j], "se": se, "lo": b[j] - 1.96 * se, "hi": b[j] + 1.96 * se})
-        R = np.column_stack([np.eye(k - 1), -np.ones(k - 1)])     # effects equal across subgroups
-        d = R @ b
-        chi2 = float(d @ np.linalg.solve(R @ V @ R.T, d))
-        tests.append({"split": split, "df": k - 1, "chi2": chi2, "p": float(stats.chi2.sf(chi2, k - 1))})
-    return pl.DataFrame(rows), pl.DataFrame(tests)
+                         "2SLS": b[j], "se": se, "lo": b[j] - 1.96 * se, "hi": b[j] + 1.96 * se, "p_equal": p_equal})
+    return pl.DataFrame(rows)
 
 
 # ---------------------------------------------------------------- robustness value
