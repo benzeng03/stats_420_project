@@ -3,8 +3,9 @@ CLAUDE.md
 __pycache__/
 .ipynb_checkpoints/
 
-# Course materials
+# Course materials (figure PDFs are kept for the LaTeX report)
 *.pdf
+!figures/*.pdf
 
 # Raw and processed data (too large for GitHub); keep event definitions and plot inputs
 data/*
