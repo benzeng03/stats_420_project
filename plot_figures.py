@@ -111,6 +111,9 @@ def level1():
     level1, _ = load("level1")
     rows = [("on", "Reminder on"), ("off", "Reminder off"), ("all", "Both periods")]
     fig, ax = plt.subplots(figsize=(WIDTH, 2.4))
+    a = level1.filter(pl.col("periods") == "all").row(0, named=True)    # E[Y]: sample mean over both periods
+    ey = (a["n_X1"] * a["P(Y|X=1)"] + a["n_X0"] * a["P(Y|X=0)"]) / (a["n_X1"] + a["n_X0"])
+    ax.axvline(ey, color=REF, lw=1, ls="--", zorder=1)
     for i, (period, _) in enumerate(rows):
         r = level1.filter(pl.col("periods") == period).row(0, named=True)
         p0, p1 = r["P(Y|X=0)"], r["P(Y|X=1)"]
@@ -119,7 +122,11 @@ def level1():
                     arrowprops=dict(arrowstyle="-|>,head_length=0.5,head_width=0.3", color=c, lw=1.5, shrinkA=5, shrinkB=6))
         ax.plot(p0, i, "s", ms=7, color=GRAY, mec="white", mew=1.5, zorder=3)
         ax.plot(p1, i, "o", ms=7, color=c, mec="white", mew=1.5, zorder=3)
-        ax.text((p0 + p1) / 2, i - 0.18, f"{r['diff']:+.1f} pp", ha="center", va="bottom", fontsize=8, color=INK2)
+        mid = (p0 + p1) / 2
+        if abs(mid - ey) < 0.35:                # keep the label clear of the E[Y] line
+            mid = ey + 0.35
+        ax.text(mid, i - 0.18, f"{r['diff']:+.1f} pp", ha="center", va="bottom", fontsize=8, color=INK2,
+                bbox=dict(facecolor="white", edgecolor="none", pad=1), zorder=4)
     ax.set_yticks(range(len(rows)), [label for _, label in rows])
     ax.tick_params(axis="y", length=0)
     ax.spines["left"].set_visible(False)
@@ -129,7 +136,8 @@ def level1():
     ax.grid(axis="x")
     ax.legend(handles=[plt.Line2D([], [], marker="s", ls="", ms=7, color=GRAY, mec="white", label="No promotion"),
                        plt.Line2D([], [], marker="o", ls="", ms=7, color=BLUE, mec="white", label="Promotion: higher"),
-                       plt.Line2D([], [], marker="o", ls="", ms=7, color=ORANGE, mec="white", label="Promotion: lower")], **LEGEND)
+                       plt.Line2D([], [], marker="o", ls="", ms=7, color=ORANGE, mec="white", label="Promotion: lower"),
+                       plt.Line2D([], [], color=REF, lw=1, ls="--", label=f"E[Y] = {ey:.2f}%")], **LEGEND)
     save(fig, "level1")
 
 

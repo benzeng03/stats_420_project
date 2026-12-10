@@ -1,0 +1,501 @@
+\documentclass[12pt, a4paper]{article}
+\usepackage[a4paper, margin=2.2cm]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[font=small, labelfont=bf, skip=5pt]{caption}
+\usepackage{placeins}
+\usepackage{hyperref}
+
+\definecolor{uclablue}{RGB}{39, 116, 174}
+\definecolor{slate}{RGB}{71, 85, 105}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=uclablue,
+    citecolor=uclablue,
+    urlcolor=uclablue
+}
+
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0pt}
+\setlist{itemsep=0.1em, topsep=0.25em}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.85}
+\renewcommand{\bottomfraction}{0.6}
+\setcounter{totalnumber}{5}
+\setcounter{topnumber}{3}
+
+\begin{document}
+
+\begin{center}
+    {\LARGE \bfseries STATS 420 Final Project - Fingerhut Cart Reminder Causal Analysis}\\[0.5em]
+    {\large Ben Zeng, Yu Huang}\\[0.3em]
+    {\large \color{uclablue} STATS 420 Final Project Report}\\[0.2em]
+    {\normalsize \color{slate} December 11, 2026}\\[0.2em]
+    {\small \url{https://github.com/benzeng03/stats_420_project}}
+\end{center}
+
+\vspace{0.1em}
+\hrule
+\vspace{0.4em}
+
+
+\section{Introduction}
+
+\subsection{Data}
+\label{sec:data}
+Fingerhut is an online retailer that specializes in offering credit to customers with poor credit histories. The data are the company's records of each customer's journey from first contact to a shipped order: an event log of roughly 65 million rows, each recording one event in a journey together with its type and time. We treat each pair of \texttt{customer\_id} and \texttt{account\_id} as one journey. About 12.4\% of the rows are exact duplicates, which we remove first. A journey that contains an \texttt{order\_shipped} event counts as a success; a journey with no shipment after the customer has been inactive for at least 60 days counts as a failure. The remaining journeys are still ongoing, so their outcome is not yet known. Counting them as failures would be misleading, so we leave them out, which leaves 1{,}608{,}958 journeys.
+
+\subsection{Causal Question}
+Many journeys stop at an abandoned cart: the customer adds an item to the cart but leaves without ordering. During parts of the period covered by the event log, Fingerhut sent a promotion shortly after such a customer left, which can be interpreted as a \textbf{cart reminder}. We define a cart reminder as a promotion sent to a customer between $t_0$ and $t_0 + t_1$ minutes after they become \textbf{inactive with items in the cart}; promotions and catalogs sent by the company do not count as customer activity. The question that matters to the business is whether sending this reminder actually leads these customers to complete their purchase.
+
+Figure~\ref{fig:reminder_delay} shows that the promotions sent after a customer leaves are highly concentrated around 30 minutes of inactivity. To capture most of these promotions, we choose $t_0 = 20$ and $t_1 = 60$. Figure~\ref{fig:weekly_promo} shows that, during specific time periods, more than 80\% of the customers with an abandoned cart receive a cart reminder on average. The pattern is clear, so we regard these periods as times when Fingerhut ``turned on the switch'' for automatically sending cart reminders, following some underlying algorithm. Apart from calendar time, this switch can be viewed as an intervention that shares no unobserved confounders with the outcome.
+
+\subsection{Study Population}
+\label{sec:population}
+We focus on the part of the journey in which a reminder could be sent. It starts at the first time the customer abandons a cart after being approved for credit. A customer is considered to have left the site once $t_0 = 20$ minutes have passed since their last action; we call this moment the \textbf{exit time} $\tau = \text{last action} + t_0$, and promotions are created by Fingerhut from $\tau$ on. Fixing $\tau$ matters: anything that happened before the customer left, such as how many items they added to the cart or whether they had received earlier promotions, can be treated as a covariate, whereas anything after $\tau$ could be affected by the reminder, so we do not control for it.
+
+The analysis sample consists of the first exits with items in the cart whose exit time falls in ISO years 2021--2022 ($n = 450{,}957$). Later exits are not used: from 7 February 2023 the site stopped logging most browsing and cart events (within an hour of approval, the share of customers with a logged page view fell from about 58\% to 0.1\%), so later cart exits are not comparable with earlier ones.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/reminder_delay.pdf}
+    \caption{Minutes from the last action before the first exit to the next promotion (analysis sample, switch on); the dashed lines mark $t_0$ and $t_0 + t_1$, the window used for $X$.}
+    \label{fig:reminder_delay}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/weekly_promo.pdf}
+    \caption{Weekly share of first exits that receive a promotion $t_0$ to $t_0 + t_1$ minutes after the last action, with and without items in the cart (all first exits); the dashed lines mark the switch dates.}
+    \label{fig:weekly_promo}
+\end{figure}
+
+
+\section{Causal Model}
+\label{sec:model}
+
+\subsection{Variables}
+\label{sec:variables}
+\textbf{Treatment $X$.} $X = 1$ if the customer receives any promotion within $t_1 = 60$ minutes after $\tau$, i.e., between $t_0 = 20$ and $t_0 + t_1 = 80$ minutes after their last action. The data record only when a promotion was sent, not what kind it was, so calling it a reminder is our interpretation based on its timing.
+
+\textbf{Outcome $Y$.} $Y = 1$ if the journey ends in a shipped order. As explained in Section~\ref{sec:data}, ongoing journeys are excluded.
+
+\textbf{Instrument $Z$.} $Z = 1$ if $\tau$ falls in a period when the reminder switch is on. There are two such periods, 2 March to 7 October 2021 and 15 April 2022 to 6 February 2023; since the analysis sample ends with ISO year 2022, only the part of the second period up to then is used. We drop the days on which the switch was turned on or off. The share of customers who receive a promotion jumps sharply at each switch date (Figure~\ref{fig:weekly_promo}). The switch is set by the company according to calendar dates, and customers cannot influence it; we therefore treat $Z$ as free of unobserved confounding once calendar time is controlled for.
+
+\textbf{Covariates $W = (T, H)$.} For the customer's history $H$, we use only events that happened before the customer left; Table~\ref{tab:history} lists them by variable type. We also include calendar time $T$ (written $t$ in the regressions) as a linear trend, because the success rate declines over the period; Section~\ref{sec:method} explains this choice. $W$ denotes all controls together: a constant, $t$, and $H$.
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{History variables $H$, computed from the events before the customer left, grouped by variable type.}
+    \label{tab:history}
+    \begin{tabularx}{\textwidth}{l>{\raggedright\arraybackslash}X}
+        \toprule
+        Variable & Definition \\
+        \midrule
+        \multicolumn{2}{l}{\textit{Count, entered as $\log(1+x)$}} \\
+        \texttt{n\_events} & Number of customer actions (promotions and catalogs not counted) \\
+        \texttt{n\_browse} & Number of product-browsing events \\
+        \texttt{n\_view\_cart} & Number of cart views \\
+        \texttt{n\_add\_cart} & Number of add-to-cart events \\
+        \texttt{n\_app\_views} & Number of views of the web application page \\
+        \texttt{n\_catalogs} & Number of catalogs mailed or emailed \\
+        \texttt{n\_promos} & Number of promotions received \\
+        \addlinespace
+        \multicolumn{2}{l}{\textit{Duration in days, entered as $\log(1+x)$}} \\
+        \texttt{days\_since\_approval} & Days from the first approval to leaving \\
+        \texttt{journey\_days} & Days from the first event of the journey to leaving \\
+        \addlinespace
+        \multicolumn{2}{l}{\textit{Indicator, entered as 0/1}} \\
+        \texttt{reached\_checkout} & Began checkout \\
+        \texttt{web\_application\_submit} & Submitted the credit application on the web \\
+        \texttt{site\_registration} & Registered on the site \\
+        \texttt{prequal\_3rd\_party} & Came through a third-party pre-application \\
+        \texttt{declined\_before\_approval} & Declined (web or phone) before the first approval \\
+        \texttt{campaign\_click} & Clicked a marketing campaign \\
+        \texttt{campaign\_email\_click} & Clicked a campaign email \\
+        \addlinespace
+        \multicolumn{2}{l}{\textit{Categorical, entered as dummies}} \\
+        \texttt{exit\_event} & Last action: browse, view cart, checkout, or add to cart \\
+        \texttt{approved\_by} & Channel of the first approval: web or phone \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\subsection{Causal Diagram}
+\label{sec:dag}
+We propose the causal diagram in Figure~\ref{fig:dag}. $T$ affects $X$ and $Y$ because both may change over time, and $Z$ is defined by time intervals. A customer's history $H$ may affect both whether they receive a cart reminder ($X$)---for example, a customer who received a promotion recently may be less likely to receive a reminder---and whether the order is eventually shipped ($Y$). We assume that $T$ is uncorrelated with $H$, that is, customers' behavior on the website does not change over time (for example, a customer who is more willing to purchase always browses more, regardless of the year). However, there may be other unobserved confounders between $X$ and $Y$, since $T$ and $H$, the factors we observe in the data, do not capture the whole customer profile.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.38\textwidth]{figures/dag.pdf}
+    \caption{Causal diagram: the dashed arc is the unobserved confounding $U_{XY}$ between $X$ and $Y$.}
+    \label{fig:dag}
+\end{figure}
+
+A concrete example: Fingerhut does not fully control $X$. If a customer returns to the site soon after leaving, the reminder is often not sent, and such customers are also more likely to order anyway. How eager a customer is to return is only partly reflected in $H$, so it acts as an unobserved confounder $U_{XY}$. This is why a simple comparison of customers with and without a reminder would be misleading; instead, we rely on $Z$, which customers cannot influence.
+
+
+\section{Level 1: Associational}
+
+In the analysis sample defined in Section~\ref{sec:population} (the same sample as in Level 2), we compute
+\[
+P(Y=1 \mid X=1) - P(Y=1 \mid X=0)
+\]
+for all periods, for the switch-on periods, and for the switch-off periods (Table~\ref{tab:level1} and Figure~\ref{fig:level1}).
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{Level 1: success rate (\%) by whether a promotion was received in the reminder window.}
+    \label{tab:level1}
+    \begin{tabular}{lrrrrr}
+        \toprule
+        Periods & $n_{X=1}$ & $n_{X=0}$ & $P(Y \mid X=1)$ & $P(Y \mid X=0)$ & Difference \\
+        \midrule
+        All        & 260{,}310 & 190{,}647 & 22.38 & 24.47 & $-2.09$ \\
+        Switch on  & 247{,}068 &  49{,}747 & 22.18 & 26.81 & $-4.62$ \\
+        Switch off &  13{,}242 & 140{,}900 & 26.03 & 23.65 & $2.38$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/level1.pdf}
+    \caption{Level 1: success with and without a cart reminder; each arrow points from no promotion to promotion; the dashed line marks the sample mean $E[Y]$.}
+    \label{fig:level1}
+\end{figure}
+
+Figure~\ref{fig:level1} shows that when the reminder switch is on, customers who receive a reminder are less likely to end in success; when the switch is off, the association reverses, and overall it is negative. This association is not causal because of selection bias: for instance, customers who are more willing to buy come back and check out sooner, before a reminder is sent, so those who receive a reminder were less likely to buy in the first place (Section~\ref{sec:dag}).
+
+
+\FloatBarrier
+\section{Level 2: Interventional}
+\label{sec:method}
+
+\subsection{Model and Estimation}
+To estimate the causal effect of $X$ on $Y$, we assume a linear SCM and use $Z$ as an instrumental variable. With $W = (T, H)$ (Figure~\ref{fig:dag_given_w}), the mechanisms are
+\[
+\mathcal{M}_{\cdot \mid W} = \left\{
+\begin{array}{l}
+Z \leftarrow U_Z \\
+X \leftarrow \pi Z + \lambda_X U_{XY} + U_X \\
+Y \leftarrow \beta X + \lambda_Y U_{XY} + U_Y
+\end{array}
+\right.
+\]
+with mutually independent exogenous variables $U_Z, U_X, U_Y, U_{XY}$. As derived in class, the causal effect of $X$ on $Y$ is
+\[
+\beta = \frac{\operatorname{Cov}(Z, Y \mid W)}{\operatorname{Cov}(Z, X \mid W)},
+\]
+i.e., the reduced-form effect $\pi\beta$ ($Z \to Y$) divided by the first-stage effect $\pi$ ($Z \to X$), both with the same controls $W$.
+
+Since $Z$ is determined by $T$, $\operatorname{Var}(Z \mid W = w) = 0$ for every $w$, so both conditional covariances are 0 and the ratio is undefined. Instead, we assume a specific form for $W$, namely that it enters linearly together with the other observables, and estimate each conditional covariance from the residuals of the variables after an OLS regression on $W$:
+\[
+\widehat{\operatorname{Cov}}(Z, Y \mid W) = \frac{1}{n}\sum_i \tilde{z}_i \tilde{y}_i, \qquad
+\widehat{\operatorname{Cov}}(Z, X \mid W) = \frac{1}{n}\sum_i \tilde{z}_i \tilde{x}_i,
+\]
+where $\tilde{x}_i$, $\tilde{y}_i$ and $\tilde{z}_i$ are the residuals from the OLS regressions of $X$, $Y$ and $Z$ on $W$, respectively.
+
+In particular, we assume that $Y$ follows a linear trend in calendar time $T$. A linear trend changes smoothly over time, so it can be separated from the jumps in $Y$ when $Z$ is switched on and off. Fingerhut's shutdown in 2025 also supports an overall downward trend. However, a linear trend does not capture the seasonal fluctuations in $Y$, as the underfit in Figure~\ref{fig:trend_fit} shows. Appendix~\ref{app:time_form} compares the estimate under other forms of $T$.
+
+In practice, we compute $\hat\beta$ by the two-stage least squares (2SLS) procedure:
+\begin{enumerate}
+    \item regress $X$ on $Z$ and the covariates $W$ to obtain the fitted values $\hat{X}$;
+    \item regress $Y$ on $\hat{X}$ and $W$; the coefficient of $\hat{X}$ is $\hat\beta$,
+\end{enumerate}
+where $W_i = (1, t_i, H_i)$. After residualizing all variables with respect to $W$, the IV coefficient reduces to
+\[
+\hat\beta = \frac{\sum_i \tilde{z}_i \tilde{y}_i}{\sum_i \tilde{z}_i \tilde{x}_i}
+= \frac{\widehat{\operatorname{Cov}}(Z, Y \mid W)}{\widehat{\operatorname{Cov}}(Z, X \mid W)}.
+\]
+
+Appendix~\ref{app:aipw} shows that back-door adjustment for $W$ alone, without the instrument, gives implausible estimates, consistent with the unobserved confounding $U_{XY}$.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.38\textwidth]{figures/dag_given_w.pdf}
+    \caption{Causal diagram given $W = (T, H)$: boxed nodes are conditioned on, and their arrows are faded.}
+    \label{fig:dag_given_w}
+\end{figure}
+
+\FloatBarrier
+\subsection{Checking the IV Assumptions}
+\label{sec:iv_check}
+\begin{enumerate}
+    \item \textbf{Relevance.} The arrow $Z \to X$ is clear, as turning on the switch allows many more customers to receive cart reminders (Figure~\ref{fig:weekly_promo}).
+    \item \textbf{Exclusion.} We assume that turning on the switch itself does not directly affect the success rate, i.e., $Z$ affects $Y$ only through $X$. Appendix~\ref{app:time_form} checks this with a placebo sample of customers without items in their cart, who in principle never receive a cart reminder.
+    \item \textbf{Exogeneity.} We assume that the individual customer profile does not influence the decision to turn on the switch $Z$. Since $Z$ is set by calendar dates, the remaining threat is a time-varying factor beyond the linear trend in $t$, such as seasonality, that changes together with $Z$; Section~\ref{sec:sensitivity} and Appendix~\ref{app:time_form} assess this.
+\end{enumerate}
+
+\subsection{Results}
+\label{sec:level2_results}
+Using the instrumental variable, the cart reminder shows a positive effect on the outcome, with a confidence interval that excludes 0 (Table~\ref{tab:level2}). In magnitude, the 1.30 pp increase is 5.6\% of the average outcome $E[Y] = 23.26\%$ in the sample.
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{Level 2: 2SLS with the reminder switch $Z$ as instrument and controls $W = (t, H)$ (percentage points; 95\% CI clustered by ISO year-week).}
+    \label{tab:level2}
+    \begin{tabular}{lr}
+        \toprule
+        $n$ & 450{,}957 \\
+        Effect of a cart reminder on success, $\hat\beta$ & $1.30$ [0.21, 2.39] \\
+        First stage, $\hat\pi$ ($Z \to X$) & 74.77 \\
+        Reduced form, $\hat\pi\hat\beta$ ($Z \to Y$) & $0.97$ \\
+        Linear trend (pp per year) & $-3.89$ \\
+        Weekly RMSE & 2.38 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/trend_fit_t.pdf}
+    \caption{Weekly success, fitted with and without the reminder effect; shaded = reminder switch on.}
+    \label{fig:trend_fit}
+\end{figure}
+
+\FloatBarrier
+\section{Level 3: Counterfactual}
+
+Under the linear SCM, $Y \leftarrow \beta X + \lambda_Y U_{XY} + U_Y$, so $Y_{x_1} - Y_{x_0} = \beta$ for every customer, and
+\[
+\text{ETT} = E[Y_{x_1} - Y_{x_0} \mid X=1] = \beta = E[Y_{x_1} - Y_{x_0} \mid X=0] = \text{ETU}.
+\]
+The linear SCM therefore assumes a homogeneous effect across the whole population. Although we cannot test for heterogeneity along the unobserved $U$, we can perform a simple check by estimating $\beta$ within subgroups defined by the observed $H$ (Table~\ref{tab:subgroups}).
+
+\begin{table}[htbp]
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{4pt}
+    \caption{Level 3: 2SLS by subgroup (percentage points). $p_{\text{equal}}$ tests equal effects within each split. Overall: ETT $=$ ETU $= \beta = 1.30$ [0.21, 2.39].}
+    \label{tab:subgroups}
+    \begin{tabular}{llrrrcl}
+        \toprule
+        Split & Group & $n$ & First stage & 2SLS & 95\% CI & $p_{\text{equal}}$ \\
+        \midrule
+        Promotion before leaving & no  & 336{,}431 & 81.57 & 1.31 & [0.09, 2.54] & 0.16 \\
+                                 & yes & 114{,}526 & 60.56 & 2.79 & [0.85, 4.73] & \\
+        \addlinespace
+        Times added to cart & 1  & 252{,}943 & 78.47 & 0.92 & [$-0.13$, 1.98] & 0.13 \\
+                            & 2+ & 198{,}014 & 70.15 & 1.79 & [0.39, 3.19] & \\
+        \addlinespace
+        Reached checkout & no  & 197{,}223 & 74.12 & 0.77 & [$-0.54$, 2.09] & 0.042 \\
+                         & yes & 253{,}734 & 75.33 & 1.73 & [0.67, 2.80] & \\
+        \addlinespace
+        Days since approval & 0  & 373{,}770 & 75.54 & 1.50 & [0.39, 2.61] & 0.85 \\
+                            & 1+ &  77{,}187 & 71.23 & 1.60 & [0.15, 3.05] & \\
+        \addlinespace
+        Events before leaving & above median       & 207{,}572 & 67.31 & 1.97 & [0.51, 3.43] & 0.047 \\
+                              & at or below median & 243{,}385 & 81.87 & 0.92 & [$-0.03$, 1.87] & \\
+        \addlinespace
+        Journey length (days) & above median       & 225{,}477 & 71.48 & 1.44 & [0.12, 2.76] & 0.80 \\
+                              & at or below median & 225{,}480 & 79.14 & 1.31 & [0.22, 2.40] & \\
+        \addlinespace
+        Catalog before leaving & no  & 421{,}815 & 74.81 & 1.59    & [0.44, 2.74] & $4 \times 10^{-5}$ \\
+                               & yes &  29{,}142 & 74.19 & $-1.99$ & [$-3.66$, $-0.33$] & \\
+        \addlinespace
+        3rd-party pre-application & no  & 421{,}041 & 74.37 & 1.22 & [0.18, 2.25] & 0.74 \\
+                                  & yes &  29{,}916 & 79.22 & 1.51 & [$-0.63$, 3.66] & \\
+        \addlinespace
+        Approved by & phone &   1{,}715 & 61.04 & 6.34 & [$-2.21$, 14.89] & 0.24 \\
+                    & web   & 449{,}242 & 74.83 & 1.29 & [0.20, 2.38] & \\
+        \addlinespace
+        Last action before leaving & add to cart &  31{,}859 & 79.41 & 1.44 & [$-0.21$, 3.08] & 0.94 \\
+                                   & browse      & 156{,}516 & 69.77 & 1.19 & [$-0.24$, 2.63] & \\
+                                   & checkout    & 145{,}630 & 79.10 & 1.46 & [0.43, 2.49] & \\
+                                   & view cart   & 116{,}952 & 74.79 & 1.21 & [$-0.08$, 2.50] & \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Among the splits we tested, the only one with significant heterogeneity after a Bonferroni correction for the 10 splits ($p < 0.005$) is whether the customer received a catalog before leaving. This heterogeneity has little influence on the overall estimate, however, since the ``yes'' group makes up only about 6\% of the sample.
+
+
+\FloatBarrier
+\section{Sensitivity Analysis}
+\label{sec:sensitivity}
+
+\paragraph{Unobserved confounding of the instrument.}
+Because our model is linear by design, we assess sensitivity to unobserved confounding of the instrument with the robustness value for linear regression. Suppose an omitted $U$ is associated with both the instrument $Z$ and the outcome $Y$ after conditioning on the measured covariates $W$. Its confounding strength can be summarized by
+\[
+R^2_{Z\sim U\mid W} \quad \text{and} \quad R^2_{Y\sim U\mid Z,W}.
+\]
+The robustness value is the common partial $R^2$, denoted $r^2$, that would suffice to reduce the point estimate $\hat\alpha$ to zero when $R^2_{Z\sim U\mid W} = R^2_{Y\sim U\mid Z,W} = r^2$. Let
+\[
+f = \frac{|t_{\hat\alpha}|}{\sqrt{df}},
+\]
+where $\hat\alpha$ is the OLS estimate of $\alpha = \pi\beta$ in the reduced form $Y = \alpha Z + \delta W + \varepsilon$, $t_{\hat\alpha}$ is its $t$-statistic, and $df$ is the residual degrees of freedom. Since $\beta = \alpha / \pi$, a $U$ that reduces $\hat\alpha$ to zero also reduces the 2SLS estimate to zero. The robustness value is then
+\[
+\operatorname{RV} = \frac{1}{2}\left(\sqrt{f^4+4f^2}-f^2\right).
+\]
+Here $t_{\hat\alpha}$ is the ordinary OLS $t$-statistic: whether $U$ reduces the point estimate to 0 does not depend on how the standard error is clustered. For the confidence interval to reach 0, $f$ is replaced by $f_{\text{cl}} - 1.96/\sqrt{df-1}$, where $f_{\text{cl}}$ uses the $t$-statistic with standard errors clustered by ISO year-week, as in the 2SLS confidence interval.
+
+\paragraph{Leave-one-confounder-out benchmark.}
+We leave out one observed control $W_j$ at a time and compute
+\[
+R^2_{Z\sim W_j\mid W_{-j}}, \qquad R^2_{Y\sim W_j\mid Z,W_{-j}}, \qquad \text{bias factor} = \sqrt{\frac{R^2_{Z\sim W_j\mid W_{-j}}\; R^2_{Y\sim W_j\mid Z,W_{-j}}}{1-R^2_{Z\sim W_j\mid W_{-j}}}},
+\]
+which we compare with the critical value $\sqrt{\operatorname{RV}^2/(1-\operatorname{RV})}$ ($= f$). A ratio above 1 means that a $U$ as strong as $W_j$ could reduce the estimate to 0. Categorical controls (\texttt{exit\_event}, \texttt{approved\_by}) are left out as a block, and their partial $R^2$ uses the best linear combination of the dummies.
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{Robustness value of the reduced form ($\hat\alpha = 0.97$ pp, $df = 450{,}934$).}
+    \label{tab:rv}
+    \begin{tabular}{rrrrrr}
+        \toprule
+        $t$ (OLS) & $t$ (clustered) & $f$ & RV (\%) & RV for CI to reach 0 (\%) & Critical bias factor \\
+        \midrule
+        6.9223 & 2.3702 & 0.0103 & 1.0255 & 0.0611 & 0.0103 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{Leave-one-confounder-out benchmark.}
+    \label{tab:loco}
+    \begin{tabular}{lrrrr}
+        \toprule
+        Hidden control & $R^2_{ZU}$ (\%) & $R^2_{YU}$ (\%) & Bias factor & Bias factor / critical \\
+        \midrule
+        $t$ (linear trend)                  & 5.9960 & 0.2680 & 0.0131 & 1.2684 \\
+        \texttt{n\_promos}                  & 4.7097 & 0.0191 & 0.0031 & 0.2981 \\
+        \texttt{n\_browse}                  & 0.2198 & 0.1492 & 0.0018 & 0.1759 \\
+        \texttt{days\_since\_approval}      & 0.2167 & 0.0748 & 0.0013 & 0.1236 \\
+        \texttt{n\_catalogs}                & 0.0735 & 0.0668 & 0.0007 & 0.0680 \\
+        \texttt{web\_application\_submit}   & 0.6842 & 0.0064 & 0.0007 & 0.0646 \\
+        \texttt{n\_add\_cart}               & 0.0655 & 0.0243 & 0.0004 & 0.0388 \\
+        \texttt{n\_events}                  & 0.2800 & 0.0051 & 0.0004 & 0.0367 \\
+        \texttt{exit\_event}                & 0.0073 & 0.0539 & 0.0002 & 0.0193 \\
+        \texttt{prequal\_3rd\_party}        & 0.0050 & 0.0729 & 0.0002 & 0.0186 \\
+        \texttt{approved\_by}               & 0.0018 & 0.0600 & 0.0001 & 0.0100 \\
+        \texttt{journey\_days}              & 0.0037 & 0.0234 & 0.0001 & 0.0091 \\
+        \texttt{n\_view\_cart}              & 0.0120 & 0.0066 & 0.0001 & 0.0086 \\
+        \texttt{campaign\_click}            & 0.2088 & 0.0004 & 0.0001 & 0.0084 \\
+        \texttt{reached\_checkout}          & 0.0063 & 0.0079 & 0.0001 & 0.0069 \\
+        \texttt{declined\_before\_approval} & 0.0016 & 0.0286 & 0.0001 & 0.0067 \\
+        \texttt{n\_app\_views}              & 1.1876 & 0.0000 & 0.0001 & 0.0057 \\
+        \texttt{campaign\_email\_click}     & 0.0178 & 0.0007 & 0.0000 & 0.0034 \\
+        \texttt{site\_registration}         & 0.0004 & 0.0004 & 0.0000 & 0.0004 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Only the linear time trend has a bias factor above the critical value: a confounder at least as strong as $t$ (for example, a more flexible, higher-order trend in $t$) could reduce the estimate to 0. Figure~\ref{fig:trend_fit} shows that the linear trend fails to capture the seasonal fluctuations of $Y$. However, an overly flexible model of time (especially one that can produce sharp jumps, such as a tree-based model) may absorb the change caused by the switch itself and bias the estimated effect. Moreover, the estimate depends heavily on the form of the model and is highly unstable (Appendix~\ref{app:time_form}). We therefore use a linear trend as a simple approximation of the overall trend. For every other control, a confounder of the same strength could not reduce the estimate to 0: their $R^2_{ZU}$ values are small, so they explain little of $Z$.
+
+\FloatBarrier
+\section{Conclusion}
+
+In this work, we examined the effect of cart reminder promotions on the journey success rate. The Level 2 results show that the effect $\beta$ is positive, $+1.30$ pp, with a 95\% confidence interval of [0.21, 2.39] that excludes 0. The Level 3 results show significant heterogeneity in only one small subgroup, broadly in agreement with the homogeneity implied by the linear model. In the sensitivity analysis, the only variable above the critical value is the linear trend, which shows that our result is sensitive to the assumption on $T$. Appendix~\ref{app:time_form} compares different forms of $T$.
+
+\paragraph{Limitations}
+\begin{enumerate}
+    \item \textbf{Time trend assumption.} The linear trend cannot fit the seasonal fluctuations of $Y$, and the result is sensitive to the assumed form of $T$.
+    \item \textbf{Homogeneity.} The linear model assumes a homogeneous effect; our result may not be valid if the population is highly heterogeneous.
+    \item \textbf{Definition of treatment.} The cart reminder label is inferred from the time window after inactivity; promotions other than cart reminders (such as mass-send promotions) that fall in this window may be misclassified as reminders.
+\end{enumerate}
+
+\section*{Contribution Statement}
+Ben Zeng defined the causal question, built the causal model, and carried out most of the Level 2 and Level 3 analyses. Yu Huang was responsible for the data cleaning, the Level 1 associational analysis, and the writing of the report.
+
+\label{endofmain}
+\newpage
+
+\appendix
+\section*{Appendix}
+
+\section{AIPW: Checking for the Unobserved Confounding \texorpdfstring{$U_{XY}$}{U\_XY}}
+\label{app:aipw}
+
+We estimate the effect of $X$ on $Y$ by back-door adjustment for $W = (T, H)$ alone, without the instrument, using cross-fitted AIPW (double machine learning). With $\pi(W) = P(X=1 \mid W)$ and $\mu_x(W) = E[Y \mid X=x, W]$,
+\[
+\widehat{\text{ATE}} = \frac{1}{n}\sum_i \left[\hat\mu_1(W_i) - \hat\mu_0(W_i) + \frac{X_i\,(Y_i - \hat\mu_1(W_i))}{\hat\pi(W_i)} - \frac{(1-X_i)\,(Y_i - \hat\mu_0(W_i))}{1-\hat\pi(W_i)}\right],
+\]
+\[
+\widehat{\text{ETT}} = \frac{1}{n\,\bar X}\sum_i \left[X_i\,(Y_i - \hat\mu_0(W_i)) - \frac{(1-X_i)\,\hat\pi(W_i)}{1-\hat\pi(W_i)}\,(Y_i - \hat\mu_0(W_i))\right].
+\]
+$\hat\pi$ and $\hat\mu_x$ are fitted by xgboost with 5-fold cross-fitting, $\hat\pi$ is truncated to $[0.001, 0.999]$, and standard errors are clustered by ISO year-week. We compute the estimates for all periods, the switch-on periods, and the switch-off periods, and compare them with the 2SLS estimate (Table~\ref{tab:aipw}).
+
+\begin{table}[htbp]
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{4pt}
+    \caption{Cross-fitted AIPW by period (percentage points; 95\% CI clustered by ISO year-week).}
+    \label{tab:aipw}
+    \begin{tabular}{lrrrccr}
+        \toprule
+        & & $P(X=1)$ & Raw & & & $\hat\pi \notin [0.05, 0.95]$ \\
+        Sample & $n$ & (\%) & diff. & ATE [95\% CI] & ETT [95\% CI] & (\%) \\
+        \midrule
+        All periods & 450{,}957 & 57.72 & $-2.09$ & $-3.65$ [$-4.86$, $-2.44$] & $-6.87$ [$-8.49$, $-5.26$] & 21.74 \\
+        Switch on   & 296{,}815 & 83.24 & $-4.62$ & $-6.82$ [$-7.99$, $-5.65$] & $-7.63$ [$-8.97$, $-6.29$] & 12.49 \\
+        Switch off  & 154{,}142 &  8.59 & $2.38$  & $2.18$ [0.48, 3.87]        & $-0.75$ [$-1.93$, 0.44]    & 42.90 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+The AIPW estimates are negative in the switch-on periods, positive in the switch-off periods, and negative overall. The ETT is even more negative than the ATE, which would mean that promotions hurt the customers who actually received them more than the average customer; this is implausible. These results indicate unobserved confounding $U_{XY}$, i.e., aspects of the customer profile that the web log does not capture.
+
+\section{Dependence on the Form of \texorpdfstring{$T$}{T}}
+\label{app:time_form}
+
+We re-estimate the 2SLS with the main controls, replacing the linear trend in $t$ by $t + t^2$, by $t + t^2 + t^3$, by linear $t$ plus calendar-month dummies, by linear $t$ plus an ISO-year dummy, or by an unrestricted function $g(t)$ fitted by xgboost. For $g(t)$ we use a partially linear IV model, $Y = \beta X + g(t) + \gamma_Y H + \varepsilon$: $H$ is first partialled out linearly, then $E[\,\cdot \mid t]$ of the residuals of $Y$, $X$, and $Z$ is fitted by xgboost with 5-fold cross-fitting that holds out whole ISO weeks, and
+\[
+\hat\beta = \frac{\sum_i \tilde z_i \tilde y_i}{\sum_i \tilde z_i \tilde x_i},
+\]
+where $\tilde y, \tilde x, \tilde z$ are the resulting residuals.
+
+\begin{table}[htbp]
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{4pt}
+    \caption{2SLS effect of a cart reminder (percentage points) under different forms of the time trend, with the placebo sample of first exits without items in the cart.}
+    \label{tab:time_form}
+    \begin{tabular}{lcrrc}
+        \toprule
+        Time trend & 2SLS [95\% CI] & First stage & Placebo first stage & Placebo RF [95\% CI] \\
+        \midrule
+        Linear $t$ (main)        & $1.30$ [0.21, 2.39]          & 74.77 & 4.51 & $0.30$ [$-0.30$, 0.91] \\
+        $t + t^2$                & $0.01$ [$-0.88$, 0.90]       & 76.16 & 5.06 & $-0.24$ [$-0.67$, 0.19] \\
+        $t + t^2 + t^3$          & $-0.79$ [$-1.72$, 0.14]      & 74.39 & 3.34 & $-0.41$ [$-0.89$, 0.07] \\
+        Linear $t$ + month       & $6.16$ [4.41, 7.91]          & 72.65 & 4.12 & $2.57$ [1.76, 3.37] \\
+        Linear $t$ + year        & $1.23$ [0.06, 2.40]          & 74.48 & 4.33 & $0.30$ [$-0.30$, 0.91] \\
+        xgboost $g(t)$           & $-1.45$ [$-4.52$, 1.62]      & 73.10 & 4.96 & $-2.01$ [$-3.96$, $-0.06$] \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+The form of $T$ can strongly affect the result, and there is no consistent pattern in how it changes $\beta$ (Table~\ref{tab:time_form}). For instance, all the other models are more flexible than the linear trend, yet only linear $t$ plus month dummies gives a significantly higher $\beta$, while all the others give lower estimates. The linear trend is the simplest and most restrictive assumption that avoids fitting the jumps caused by $Z$. In addition, our sample includes only customers with items in their cart. The switch $Z$ should have a near-zero effect on customers without items in their cart, who in principle never receive a cart reminder, so applying each model to these customers serves as a placebo test: the reduced-form effect of $Z$ on $Y$ in this sample (placebo RF) should be close to 0 if the time trend is adequate. Note, however, that passing the placebo test is not sufficient for a model to be correct.
+
+\section{Overall Trend in Success}
+\label{app:trend}
+
+Figure~\ref{fig:success_trend} compares the weekly success rate of all journeys in the data, by the week they start, with that of the analysis sample, by the week of the exit. Ongoing journeys have no observed outcome, so the all-journey rate is shown both with them dropped and with them counted as failures, up to June 2023 (later start weeks are mostly ongoing). Within ISO years 2021--2022, we fit a linear trend of success on $t$ to each group, without controls: $-5.02$ pp per year for all journeys ($n = 1{,}381{,}713$) and $-4.18$ pp per year for the analysis sample ($n = 450{,}957$).
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/success_trend.pdf}
+    \caption{Weekly success rate of all journeys (by start week; gray band = range due to ongoing journeys) and of the analysis sample (by exit week), with linear fits within ISO years 2021--2022; shaded = reminder switch on.}
+    \label{fig:success_trend}
+\end{figure}
+
+The downward trend in our sample matches the overall downward trend; the vertical shift arises because customers with items in their cart are naturally more likely to buy.
+
+\end{document}

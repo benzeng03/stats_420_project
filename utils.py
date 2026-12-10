@@ -287,21 +287,24 @@ def control_blocks(df):
 
 
 def robustness_value(df):
-    """Reduced form Y ~ Z + controls by OLS (Frisch-Waugh) and its robustness value, with t from the SE clustered by
-    ISO year-week (the same SE as the 2SLS CI).
+    """Reduced form Y ~ Z + controls by OLS (Frisch-Waugh) and its robustness value.
+    The point estimate reaches 0 when the bias factor reaches |t_OLS| / sqrt(df), which does not depend on how the SE is
+    clustered, so the RV for the point estimate (and the critical bias factor) uses the ordinary OLS t. The RV for the CI
+    to reach 0 uses the t from the SE clustered by ISO year-week (the same SE as the 2SLS CI).
     Returns (alpha, residual df, one-row table)"""
     Y, Z = (df[c].cast(pl.Float64).to_numpy() for c in ("Y", "Z"))
     W = np.column_stack([np.ones((df.height, 1)), *control_blocks(df).values()])
     z_res, y_res = residualize(Z, W), residualize(Y, W)
     alpha = (z_res @ y_res) / (z_res @ z_res)
+    u = y_res - alpha * z_res
     df_resid = df.height - W.shape[1] - 1
+    t_ols = alpha / np.sqrt((u @ u) / df_resid / (z_res @ z_res))
     weeks = (df["year"] * 100 + df["week"]).to_numpy()
-    meat = cluster_meat((z_res * (y_res - alpha * z_res))[:, None], weeks)[0, 0]
-    se_cl = np.sqrt(meat) / (z_res @ z_res)
-    t_val = alpha / se_cl
-    f = abs(t_val) / np.sqrt(df_resid)
+    t_cl = alpha / (np.sqrt(cluster_meat((z_res * u)[:, None], weeks)[0, 0]) / (z_res @ z_res))
+    f, f_cl = abs(t_ols) / np.sqrt(df_resid), abs(t_cl) / np.sqrt(df_resid)
     f_star = 1.96 / np.sqrt(df_resid - 1)                  # f needed for the CI to reach 0
-    table = pl.DataFrame([{"t": t_val, "f": f, "RV %": 100 * rv_of(f), "RV for CI to reach 0 %": 100 * rv_of(max(f - f_star, 0)),
+    table = pl.DataFrame([{"t (OLS)": t_ols, "t (clustered)": t_cl, "f": f, "RV %": 100 * rv_of(f),
+                           "RV for CI to reach 0 %": 100 * rv_of(max(f_cl - f_star, 0)),
                            "critical bias factor": np.sqrt(rv_of(f) ** 2 / (1 - rv_of(f)))}])
     return alpha, df_resid, table
 
