@@ -9,6 +9,8 @@ Steps
 3. For each bucket, data/processed/events_clean/bucket_<b>.parquet with one row per (journey, event, timestamp)
    (exact duplicates removed), sorted by time, and the columns the analysis uses:
    journey_id, customer_id, account_id, step, ts, ed_id, n_promos, shipped.
+   One promotion is often logged as several rows a fraction of a second apart; a promotion row within
+   PROMO_GAP_SECONDS of the previous promotion row of the same journey is dropped, so each promotion counts once.
    Ongoing journeys (no shipment, last activity less than INACTIVE_DAYS before the end of the data, so the
    outcome is not yet known) are dropped; every remaining journey ends in success (shipped) or failure.
 
@@ -35,6 +37,7 @@ PROMO, SHIP, CATALOG = 1, 28, [20, 21]          # promotion_created, order_shipp
 ORDER, APPROVED = [7, 18], [12, 15]             # place order (web / phone), application approved (web / phone)
 DAY_LEVEL = [20, 21, 26, 27, 28, 29]            # events recorded by date only, no clock time
 INACTIVE_DAYS = 60                              # no shipment and this many days without activity = failure
+PROMO_GAP_SECONDS = 5                           # promotion rows closer than this to the previous one = same promotion
 
 
 def convert_csv():
@@ -64,6 +67,10 @@ def clean_bucket(journeys, b, data_end):
           .join(journeys.filter(pl.col("bucket") == b).drop("bucket").lazy(), on=KEY, how="inner")
           .group_by("journey_id", *KEY, "ed_id", "ts").agg(pl.col("raw_step").min())    # drop exact duplicates
           .sort("journey_id", "ts", "raw_step")
+          # drop repeated rows of the same promotion (within PROMO_GAP_SECONDS of the previous promotion row)
+          .with_columns(pl.when(ed == PROMO).then(pl.col("ts")).shift(1).forward_fill().over("journey_id").alias("prev_promo_ts"))
+          .filter((ed != PROMO) | pl.col("prev_promo_ts").is_null()
+                  | (pl.col("ts") - pl.col("prev_promo_ts") > pl.duration(seconds=PROMO_GAP_SECONDS)))
           .with_columns(
               pl.int_range(1, pl.len() + 1, dtype=pl.UInt32).over("journey_id").alias("step"),
               # promotions up to and including this row

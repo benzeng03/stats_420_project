@@ -101,8 +101,10 @@ def promo_delay(df, max_min):
 
 
 # ---------------------------------------------------------------- pre-exit history H
-H_LOG = ["n_events", "n_add_cart", "n_catalogs", "n_promos", "days_since_approval", "journey_days"]   # entered as log(1 + x)
-H_BIN = ["reached_checkout", "prequal_3rd_party"]
+H_LOG = ["n_events", "n_browse", "n_view_cart", "n_add_cart", "n_app_views", "n_catalogs", "n_promos",
+         "days_since_approval", "journey_days"]                                                  # entered as log(1 + x)
+H_BIN = ["reached_checkout", "prequal_3rd_party", "campaign_click", "campaign_email_click", "web_application_submit",
+         "site_registration", "declined_before_approval"]
 H_CAT = ["exit_event", "approved_by"]
 
 
@@ -116,11 +118,20 @@ def build_history(p, exits, t0):
           .group_by("journey_id").agg(
               ed.filter(activity).last().alias("exit_event"),               # last action before leaving
               activity.sum().alias("n_events"),                             # customer actions before leaving
+              (ed == 4).sum().alias("n_browse"),
+              (ed == 5).sum().alias("n_view_cart"),
               (ed == 11).sum().alias("n_add_cart"),
+              (ed == 19).sum().alias("n_app_views"),                         # views of the web application page
               (ed == 6).any().alias("reached_checkout"),
               ed.is_in(CATALOG).sum().alias("n_catalogs"),                  # catalogs mailed / emailed
               (ed == PROMO).sum().alias("n_promos"),                        # promotions received before leaving
               (ed == 22).any().alias("prequal_3rd_party"),                  # came through a 3rd-party pre-application
+              (ed == 2).any().alias("campaign_click"),                      # clicked a marketing campaign
+              (ed == 24).any().alias("campaign_email_click"),               # clicked a campaign email
+              (ed == 3).any().alias("web_application_submit"),              # submitted the credit application on the web
+              (ed == 23).any().alias("site_registration"),
+              (ts.filter(ed.is_in([13, 16])).min() < ts.filter(ed.is_in(APPROVED)).min())   # web / phone declined
+                  .fill_null(False).alias("declined_before_approval"),
               ed.filter(ed.is_in(APPROVED)).first().alias("approved_by"),   # 12 = web, 15 = phone
               ((pl.col("left_at").first() - ts.filter(ed.is_in(APPROVED)).min()).dt.total_seconds() / 86400)
                   .alias("days_since_approval"),

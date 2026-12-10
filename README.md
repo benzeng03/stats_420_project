@@ -19,7 +19,7 @@ The data are not in this repository (`data/export.csv` is about 4.4 GB).
    ```
 4. Run all cells of `stats_420_project.ipynb`. It writes the chart inputs to `data/processed/plot_data/` and redraws every figure in `figures/` (PNG and PDF).
 
-Files: `preprocess.py` (cleaning, ongoing journeys dropped), `utils.py` (helper functions used by the notebook), `plot_figures.py` (all charts; `python plot_figures.py` redraws them from the saved inputs).
+Files: `preprocess.py` (cleaning, repeated rows of one promotion merged, ongoing journeys dropped), `utils.py` (helper functions used by the notebook), `plot_figures.py` (all charts; `python plot_figures.py` redraws them from the saved inputs).
 
 ## AI disclaimer
 
