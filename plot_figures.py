@@ -5,8 +5,8 @@ The notebook calls these functions after saving each chart's inputs. To redraw f
     python plot_figures.py level1 dag     # only these
 
 Charts (saved in figures/ as PNG and PDF):
-    weekly_promo     share of first exits receiving a promotion within X_HOURS hours, by week ("Study design")
-    reminder_delay   minutes from leaving the site to the next promotion, switch on, added to cart ("Study design")
+    weekly_promo     share of first exits receiving a promotion in the X window (t0 to t0 + t1 minutes after the last action), by week
+    reminder_delay   minutes from the last action to the next promotion, switch on, added to cart
     level1           success with and without a promotion, by period (Level 1)
     trend_fit        weekly success, the fitted trend with and without the reminder effect, main specification (Level 2)
     dag              causal diagram of the main IV model (needs no notebook inputs)
@@ -15,7 +15,7 @@ Charts (saved in figures/ as PNG and PDF):
 import json
 import os
 import sys
-from datetime import date
+from datetime import date, timedelta
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
@@ -86,8 +86,7 @@ def weekly_promo():
         ref_line(ax, date.fromisoformat(day), f"{label}\n{day}")
     ax.set_ylim(0, 100)
     ax.set_ylabel("% receiving a promotion")
-    hours = f"{s['x_hours']:g} hour" + ("" if s["x_hours"] == 1 else "s")
-    ax.set_title(f"Promotion within {hours} of first leaving the site, by week", pad=26)
+    ax.set_title(f"Promotion {s['t0']}–{s['t0'] + s['t1']} minutes after the last action before the first exit, by week", pad=26)
     ax.grid(axis="y")
     ax.legend(**LEGEND)
     save(fig, "weekly_promo")
@@ -97,12 +96,12 @@ def reminder_delay():
     delay, s = load("reminder_delay")
     fig, ax = plt.subplots(figsize=(WIDTH, 2.8))
     ax.bar(delay["minute"] + 0.5, delay["pct"], width=0.85, color=BLUE)
-    ref_line(ax, s["exit_minutes"], "t0")
-    ref_line(ax, s["exit_minutes"] + 60 * s["x_hours"], f"t0 + {60 * s['x_hours']:g} min")
+    ref_line(ax, s["t0"], "t0")
+    ref_line(ax, s["t0"] + s["t1"], "t0 + t1")
     ax.set_xlim(0, s["max_min"])
-    ax.set_xlabel("Minutes from leaving the site to the next promotion")
+    ax.set_xlabel("Minutes from the last action to the next promotion")
     ax.set_ylabel("% of first exits")
-    ax.set_title("Time from first leaving the site to the next promotion", pad=20)
+    ax.set_title("Time from the last action before the first exit to the next promotion", pad=20)
     ax.grid(axis="y")
     save(fig, "reminder_delay")
 
@@ -136,8 +135,9 @@ def level1():
 def trend_fit():
     wk, s = load("trend_fit")
     fig, ax = plt.subplots(figsize=(WIDTH, 3))
-    for k, (start, end) in enumerate(s["on"]):
-        ax.axvspan(date.fromisoformat(start), date.fromisoformat(end), color=BLUE, alpha=0.07, lw=0,
+    first, last = wk["week_start"].min().date(), wk["week_start"].max().date() + timedelta(days=7)
+    for k, (start, end) in enumerate(s["on"]):      # shading clipped to the weeks with data
+        ax.axvspan(max(date.fromisoformat(start), first), min(date.fromisoformat(end), last), color=BLUE, alpha=0.07, lw=0,
                    label="Reminder on" if k == 0 else None)
     ax.plot(wk["week_start"], 100 * wk["y"], "o", ms=2.5, color=GRAY, label="Observed (H removed)")
     ax.plot(wk["week_start"], 100 * wk["fit"], color=BLUE, label="Fit: trend + reminder")

@@ -26,11 +26,12 @@ def save_plot_data(name, table=None, **scalars):
 # ---------------------------------------------------------------- study design
 # t0 = minutes without customer activity after which the customer has left the site;
 # t1 = minutes after that moment during which a promotion counts as the cart reminder (X).
-# Column "t0" of the exits table is the moment the customer is known to have left = last action + t0 minutes.
+# Column "exit_ts" of the exits table is the moment the customer is known to have left = last action + t0 minutes.
 def build_exits(p, t0, t1):
     """First exit after approval of each journey in one bucket: an approved customer who has not ordered browses /
     views the cart / checks out / adds to cart and then has no customer activity for t0 minutes (promotions are sent
-    by the company, so they do not count). X = any promotion in [last action + t0, last action + t0 + t1] minutes."""
+    by the company, so they do not count). X = any promotion in [last action + t0, last action + t0 + t1] minutes;
+    promo_min = minutes from the last action to the next promotion (null if none)."""
     ev = pl.scan_parquet(p)
     exits = (
         ev.filter(~ed.is_in(DAY_LEVEL)).sort("journey_id", "step")
@@ -46,23 +47,29 @@ def build_exits(p, t0, t1):
                   pl.col("next_act_ts").is_null() | (pl.col("next_act_ts") - ts > pl.duration(minutes=t0)))
           .group_by("journey_id", maintain_order=True).first()     # first exit only
           .select("journey_id", "customer_id",
-                  (ts + pl.duration(minutes=t0)).alias("t0"),
+                  (ts + pl.duration(minutes=t0)).alias("exit_ts"),
+                  ts.alias("last_ts"),
                   (pl.col("n_add_cart") > 0).alias("cart"),
                   pl.col("n_promos").alias("n_prior_promos"),      # promotions up to the last action
                   "shipped")
     )
+    promos = (ev.filter(ed == PROMO).select("journey_id", "ts")
+                .join(exits.select("journey_id", "last_ts", "exit_ts"), on="journey_id", how="inner"))
     promo_in_window = (
-        ev.filter(ed == PROMO).select("journey_id", "ts").join(exits.select("journey_id", "t0"), on="journey_id", how="inner")
-          .filter(ts >= pl.col("t0"), ts <= pl.col("t0") + pl.duration(minutes=t1))
-          .select("journey_id").unique().with_columns(pl.lit(True).alias("X"))
+        promos.filter(ts >= pl.col("exit_ts"), ts <= pl.col("exit_ts") + pl.duration(minutes=t1))
+              .select("journey_id").unique().with_columns(pl.lit(True).alias("X"))
     )
-    return (exits.join(promo_in_window, on="journey_id", how="left")
-                 .with_columns(pl.col("X").fill_null(False)).collect())
+    next_promo = (
+        promos.filter(ts > pl.col("last_ts")).group_by("journey_id")
+              .agg(((ts.min() - pl.col("last_ts").first()).dt.total_seconds() / 60).alias("promo_min"))
+    )
+    return (exits.join(promo_in_window, on="journey_id", how="left").join(next_promo, on="journey_id", how="left")
+                 .with_columns(pl.col("X").fill_null(False)).drop("last_ts").collect())
 
 
 def in_any(periods):
-    """Column t0 falls in one of the (start, end) date ranges"""
-    return pl.any_horizontal([pl.col("t0").dt.date().is_between(a, b) for a, b in periods])
+    """Column exit_ts falls in one of the (start, end) date ranges"""
+    return pl.any_horizontal([pl.col("exit_ts").dt.date().is_between(a, b) for a, b in periods])
 
 
 def add_period_y(exits, on, off):
@@ -73,6 +80,26 @@ def add_period_y(exits, on, off):
     )
 
 
+# ---------------------------------------------------------------- figures of the study design
+def weekly_promo_share(exits, start):
+    """Weekly share (%) of first exits with X = 1 (a promotion in the X window), with and without items in the cart,
+    weeks from the date start on"""
+    return (exits.filter(pl.col("exit_ts").dt.date() >= start)
+                 .group_by(pl.col("exit_ts").dt.truncate("1w").dt.date().alias("week"))
+                 .agg((100 * pl.col("X").filter(pl.col("cart")).mean()).alias("cart"),
+                      (100 * pl.col("X").filter(~pl.col("cart")).mean()).alias("no_cart"))
+                 .sort("week"))
+
+
+def promo_delay(df, max_min):
+    """Distribution of the minutes from the last action to the next promotion, in 1-minute bins up to max_min,
+    as % of all rows of df (rows with no promotion, or a later one, are in the denominator)"""
+    return (df.filter(pl.col("promo_min") < max_min)
+              .group_by(pl.col("promo_min").floor().cast(pl.Int32).alias("minute"))
+              .agg((100 * pl.len() / df.height).alias("pct"))
+              .sort("minute"))
+
+
 # ---------------------------------------------------------------- pre-exit history H
 H_LOG = ["n_events", "n_add_cart", "n_catalogs", "n_promos", "days_since_approval", "journey_days"]   # entered as log(1 + x)
 H_BIN = ["reached_checkout", "prequal_3rd_party"]
@@ -81,7 +108,7 @@ H_CAT = ["exit_event", "approved_by"]
 
 def build_history(p, exits, t0):
     """H for each first exit in one bucket, using only events up to the moment the customer left"""
-    left = exits.select("journey_id", (pl.col("t0") - pl.duration(minutes=t0)).alias("left_at")).lazy()
+    left = exits.select("journey_id", (pl.col("exit_ts") - pl.duration(minutes=t0)).alias("left_at")).lazy()
     ev = pl.scan_parquet(p).select("journey_id", "step", "ed_id", "ts").join(left, on="journey_id", how="inner")
     activity = ~ed.is_in([PROMO, *DAY_LEVEL])
     return (
@@ -107,10 +134,10 @@ def build_history(p, exits, t0):
 def add_time(df):
     """Z, ISO year / week, weekday and calendar time t (years since 2021-01-04); keeps ISO years 2021-2022"""
     return (df.with_columns((pl.col("period") == "on").alias("Z"),
-                            pl.col("t0").dt.iso_year().alias("year"),
-                            pl.col("t0").dt.week().alias("week"),
-                            pl.col("t0").dt.weekday().alias("weekday"),
-                            ((pl.col("t0") - pl.datetime(2021, 1, 4, time_zone="UTC")).dt.total_seconds() / (365.25 * 86400)).alias("t"))
+                            pl.col("exit_ts").dt.iso_year().alias("year"),
+                            pl.col("exit_ts").dt.week().alias("week"),
+                            pl.col("exit_ts").dt.weekday().alias("weekday"),
+                            ((pl.col("exit_ts") - pl.datetime(2021, 1, 4, time_zone="UTC")).dt.total_seconds() / (365.25 * 86400)).alias("t"))
               .filter(pl.col("year").is_in([2021, 2022])))
 
 
@@ -171,13 +198,18 @@ def weekly_fit(df, coef):
     Y, X = (df[c].cast(pl.Float64).to_numpy() for c in ("Y", "X"))
     beta, c_t, c_h = coef[0], coef[1:3], coef[3:]
     h_part = C[:, 2:] @ c_h
-    return (pl.DataFrame({"week_start": df["t0"].dt.truncate("1w").dt.replace_time_zone(None),
+    return (pl.DataFrame({"week_start": df["exit_ts"].dt.truncate("1w").dt.replace_time_zone(None),
                           "y": Y - (h_part - h_part.mean()), "trend": C[:, :2] @ c_t + h_part.mean(), "x": X})
               .group_by("week_start").agg(pl.col("y", "trend", "x").mean()).sort("week_start")
               .with_columns((pl.col("trend") + beta * pl.col("x")).alias("fit")))
 
 
 # ---------------------------------------------------------------- Level 3: effect homogeneity
+def above_median(c):
+    """Subgroup label: above the sample median of column c, or at or below it"""
+    return pl.when(pl.col(c) > pl.col(c).median()).then(pl.lit("above median")).otherwise(pl.lit("at or below median"))
+
+
 def subgroup_tsls(df, splits):
     """Main 2SLS (same controls, all interacted with the subgroup) within the subgroups of each split, and a Wald test that
     the subgroup effects are equal. splits = {split name: polars expression giving each row's subgroup label}.
@@ -240,15 +272,18 @@ def control_blocks(df):
 
 
 def robustness_value(df):
-    """Reduced form Y ~ Z + controls by OLS (Frisch-Waugh) and its robustness value from the ordinary OLS t (course).
+    """Reduced form Y ~ Z + controls by OLS (Frisch-Waugh) and its robustness value, with t from the SE clustered by
+    ISO year-week (the same SE as the 2SLS CI).
     Returns (alpha, residual df, one-row table)"""
     Y, Z = (df[c].cast(pl.Float64).to_numpy() for c in ("Y", "Z"))
     W = np.column_stack([np.ones((df.height, 1)), *control_blocks(df).values()])
     z_res, y_res = residualize(Z, W), residualize(Y, W)
     alpha = (z_res @ y_res) / (z_res @ z_res)
     df_resid = df.height - W.shape[1] - 1
-    se_ols = np.sqrt(((y_res - alpha * z_res) ** 2).sum() / df_resid / (z_res @ z_res))
-    t_val = alpha / se_ols
+    weeks = (df["year"] * 100 + df["week"]).to_numpy()
+    meat = cluster_meat((z_res * (y_res - alpha * z_res))[:, None], weeks)[0, 0]
+    se_cl = np.sqrt(meat) / (z_res @ z_res)
+    t_val = alpha / se_cl
     f = abs(t_val) / np.sqrt(df_resid)
     f_star = 1.96 / np.sqrt(df_resid - 1)                  # f needed for the CI to reach 0
     table = pl.DataFrame([{"t": t_val, "f": f, "RV %": 100 * rv_of(f), "RV for CI to reach 0 %": 100 * rv_of(max(f - f_star, 0)),
@@ -270,5 +305,5 @@ def loco_benchmark(df, crit):
         r2_yu = partial_r2(residualize(Y, ZW), residualize(Wj, ZW))
         bf = np.sqrt(r2_zu * r2_yu / (1 - r2_zu))
         rows.append({"hidden control": name, "R2_ZU %": 100 * r2_zu, "R2_YU %": 100 * r2_yu,
-                     "bias factor": bf, "bias factor / critical (OLS t)": bf / crit})
+                     "bias factor": bf, "bias factor / critical": bf / crit})
     return pl.DataFrame(rows).sort("bias factor", descending=True)
