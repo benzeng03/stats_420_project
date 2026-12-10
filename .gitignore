@@ -6,6 +6,7 @@ __pycache__/
 # Course materials (figure PDFs are kept for the LaTeX report)
 *.pdf
 !figures/*.pdf
+!420_final_report.pdf
 
 # Raw and processed data (too large for GitHub); keep event definitions and plot inputs
 data/*
