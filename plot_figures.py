@@ -9,6 +9,7 @@ Charts (saved in figures/ as PNG and PDF):
     reminder_delay   minutes from the last action to the next promotion, switch on, added to cart
     level1           success with and without a promotion, by period (Level 1)
     trend_fit        weekly success, the fitted trend with and without the reminder effect, main specification (Level 2)
+    success_trend    weekly success of all journeys (by start week) and of the analysis sample, with linear fits (Appendix C)
     dag              causal diagram of the main IV model (needs no notebook inputs)
     dag_given_w      the same diagram with W = (T, H) boxed (conditioned on) and their arrows faded
 """
@@ -150,6 +151,33 @@ def trend_fit():
     save(fig, "trend_fit_t")
 
 
+
+def success_trend():
+    wk, s = load("success_trend")
+    fig, ax = plt.subplots(figsize=(WIDTH, 3))
+    for k, (start, end) in enumerate(s["on"]):
+        ax.axvspan(date.fromisoformat(start), min(date.fromisoformat(end), wk["week"].max()), color=BLUE, alpha=0.07,
+                   lw=0, label="Reminder on" if k == 0 else None)
+    ax.fill_between(wk["week"], 100 * wk["all_lo"], 100 * wk["all"], color=GRAY, alpha=0.35, lw=0,
+                    label="All journeys: range due to ongoing")
+    ax.plot(wk["week"], 100 * wk["all"], color=INK2, lw=1.0, label="All journeys (by start week)")
+    ax.plot(wk["week"], 100 * wk["sample"], "o", ms=2.2, color=ORANGE, label="Analysis sample (by exit week)")
+    t = [0.0, (date(2023, 1, 2) - date(2021, 1, 4)).days / 365.25]
+    x = [date(2021, 1, 4), date(2023, 1, 2)]
+    for name, color, ls, label in [("all", INK2, "--", "Linear fit, all journeys"),
+                                   ("sample", ORANGE, "-", "Linear fit, analysis sample")]:
+        f = s["fits"][name]
+        ax.plot(x, [f["intercept"] + f["slope"] * u for u in t], color=color, ls=ls, lw=1.4, label=label)
+    ax.set_ylim(0, None)
+    ax.set_ylabel("% ending in a shipped order")
+    ax.set_title("Weekly success rate: all journeys and the analysis sample")
+    ax.xaxis.set_major_locator(mdates.MonthLocator(bymonth=(1, 7)))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    ax.grid(axis="y")
+    ax.legend(**LEGEND)
+    save(fig, "success_trend")
+
+
 def draw_dag(ax, nodes, edges, bidirected=(), labels=None, fontsize=12, boxed=(), faded=0.3):
     """Causal diagram: each node is its italic letter, solid arrows for directed edges, curved dashed double-headed
     arcs for unobserved confounding.
@@ -211,7 +239,7 @@ def dag_given_w():
     _dag("dag_given_w", boxed=("T", "H"))
 
 
-CHARTS = {f.__name__: f for f in [weekly_promo, reminder_delay, level1, trend_fit, dag, dag_given_w]}
+CHARTS = {f.__name__: f for f in [weekly_promo, reminder_delay, level1, trend_fit, success_trend, dag, dag_given_w]}
 
 if __name__ == "__main__":
     os.makedirs(FIG_DIR, exist_ok=True)

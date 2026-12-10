@@ -11,7 +11,7 @@ import polars as pl
 import xgboost as xgb
 from scipy import stats
 
-from preprocess import APPROVED, CATALOG, DAY_LEVEL, ORDER, PLOT_DATA, PROMO
+from preprocess import APPROVED, CATALOG, DAY_LEVEL, EVENTS_RAW, ORDER, PLOT_DATA, PROMO
 
 ed, ts = pl.col("ed_id"), pl.col("ts")
 
@@ -376,7 +376,8 @@ def aipw_by_period(df, seed=420):
 def xgb_time_iv(df, n_folds=5, seed=420):
     """Partially linear IV with an unrestricted time trend: Y = beta X + g(t) + gamma H. H is partialled out linearly
     (with an intercept); then E[. | t] of the residuals of Y, X and Z is fitted by xgboost, cross-fitted with whole ISO
-    weeks held out; beta = sum z~ y~ / sum z~ x~, SE clustered by ISO year-week. Returns (beta, SE, first stage)"""
+    weeks held out; beta = sum z~ y~ / sum z~ x~. Returns 2SLS, first stage and reduced form as (estimate, SE) with SEs
+    clustered by ISO year-week, in the same form as tsls()"""
     df = df.sort("journey_id")                                    # folds and fits must not depend on the row order
     C = np.delete(controls(df), 1, axis=1)                        # intercept + H, no t
     Q, _ = np.linalg.qr(C)
@@ -390,20 +391,58 @@ def xgb_time_iv(df, n_folds=5, seed=420):
         for j in range(3):
             R[te, j] -= _xgb_fit(t[tr], R[tr, j], seed + k, False).predict(t[te])
     y, x, z = R.T
-    b = (z @ y) / (z @ x)
-    se = np.sqrt(cluster_meat((z * (y - b * x))[:, None], weeks)[0, 0]) / abs(z @ x)
-    return b, se, (z @ x) / (z @ z)
+
+    def ratio(target, regressor):                                 # sum z~ target / sum z~ regressor, clustered SE
+        b = (z @ target) / (z @ regressor)
+        return b, np.sqrt(cluster_meat((z * (target - b * regressor))[:, None], weeks)[0, 0]) / abs(z @ regressor)
+    return {"2SLS": ratio(y, x), "first stage": ratio(x, z), "reduced form": ratio(y, z)}
 
 
-def time_form_check(df, seed=420):
+TIME_FORMS = [("linear t (main)", {}), ("t + t^2", {"poly": 2}), ("t + t^2 + t^3", {"poly": 3}),
+              ("linear t + month", {"month": True}), ("linear t + year", {"year": True}), ("xgboost g(t)", None)]
+
+
+def time_form_check(df, placebo=None, seed=420):
     """2SLS with the main controls, the linear trend in t replaced by t + t^2, t + t^2 + t^3, linear t + calendar-month
-    dummies, linear t + ISO-year dummy, or g(t) by xgboost"""
+    dummies, linear t + ISO-year dummy, or g(t) by xgboost. With placebo (another sample, e.g. exits without items in
+    the cart), also its first stage and reduced form (effect of Z on Y) under the same time trend. All in pp"""
+    def fit(d, kw):
+        return xgb_time_iv(d, seed=seed) if kw is None else tsls(d, **kw)
     rows = []
-    for name, kw in [("linear t (main)", {}), ("t + t^2", {"poly": 2}), ("t + t^2 + t^3", {"poly": 3}),
-                     ("linear t + month", {"month": True}), ("linear t + year", {"year": True})]:
-        r = tsls(df, **kw)
-        rows.append((name, *r["2SLS"], r["first stage"][0]))
-    rows.append(("xgboost g(t)", *xgb_time_iv(df, seed=seed)))
-    tab = pl.DataFrame(rows, schema=["time trend", "2SLS", "se", "first stage"], orient="row")
-    return tab.with_columns(pl.col("2SLS", "se", "first stage") * 100).with_columns(
-        (pl.col("2SLS") - 1.96 * pl.col("se")).alias("lo"), (pl.col("2SLS") + 1.96 * pl.col("se")).alias("hi"))
+    for name, kw in TIME_FORMS:
+        r = fit(df, kw)
+        (b, se), fs = r["2SLS"], r["first stage"][0]
+        row = {"time trend": name, "2SLS": 100 * b, "lo": 100 * (b - 1.96 * se), "hi": 100 * (b + 1.96 * se),
+               "first stage": 100 * fs}
+        if placebo is not None:
+            q = fit(placebo, kw)
+            (a, se_a), fs_p = q["reduced form"], q["first stage"][0]
+            row |= {"placebo first stage": 100 * fs_p, "placebo RF": 100 * a,
+                    "placebo RF lo": 100 * (a - 1.96 * se_a), "placebo RF hi": 100 * (a + 1.96 * se_a)}
+        rows.append(row)
+    return pl.DataFrame(rows)
+
+
+def success_trend(parts, sample, end="2023-07-01"):
+    """Weekly success rate of all journeys by the week they start (before `end`), and of the analysis sample by the
+    week of the exit. Ongoing journeys have no observed outcome: the all-journey rate is given with them dropped
+    ("all") and counted as failures ("all_lo"). Also the slope (pp per year) and intercept of a linear fit of
+    success on t (years since 2021-01-04) within ISO years 2021-2022, for all journeys and for the sample"""
+    a, b = pl.datetime(2021, 1, 4, time_zone="UTC"), pl.datetime(2023, 1, 2, time_zone="UTC")
+    week = lambda c: pl.col(c).dt.truncate("1w").dt.date().alias("week")
+    n_all = (pl.scan_parquet(EVENTS_RAW).group_by("customer_id", "account_id").agg(pl.col("ts").min().alias("start"))
+               .group_by(week("start")).agg(pl.len().alias("n_all")).collect())
+    jour = (pl.scan_parquet(parts).group_by("journey_id").agg(pl.col("ts").min().alias("start"), pl.col("shipped").first())
+              .collect().with_columns(((pl.col("start") - a).dt.total_seconds() / (365.25 * 86400)).alias("t")))
+    done = jour.group_by(week("start")).agg(pl.len().alias("n_done"), pl.col("shipped").sum().alias("n_ship"))
+    samp = sample.group_by(week("exit_ts")).agg(pl.col("Y").mean().alias("sample"), pl.len().alias("n_sample"))
+    tab = (n_all.join(done, on="week", how="left").join(samp, on="week", how="left").sort("week")
+                .filter(pl.col("n_all") >= 500, pl.col("week") < pl.lit(end).str.to_date())
+                .with_columns((pl.col("n_ship") / pl.col("n_done")).alias("all"),
+                              (pl.col("n_ship").fill_null(0) / pl.col("n_all")).alias("all_lo"))
+                .select("week", "all", "all_lo", "n_all", "sample", "n_sample"))
+    fits = {}
+    for name, d, y in [("all", jour.filter(pl.col("start") >= a, pl.col("start") < b), "shipped"), ("sample", sample, "Y")]:
+        slope, intercept = np.polyfit(d["t"].to_numpy(), d[y].cast(pl.Float64).to_numpy(), 1)
+        fits[name] = {"slope": 100 * slope, "intercept": 100 * intercept, "n": d.height}
+    return tab, fits
