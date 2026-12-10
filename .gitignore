@@ -13,3 +13,8 @@ data/*
 !data/processed/
 data/processed/*
 !data/processed/plot_data/
+
+# Local AI tooling (skills), not part of the project
+.agents/
+.claude/
+skills-lock.json
