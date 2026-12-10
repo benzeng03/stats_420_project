@@ -2,11 +2,13 @@
 and passes them in; event ids come from preprocess.py.
 
 Sections: chart inputs | study design | pre-exit history H | Level 2 (2SLS) | Level 3 (effect homogeneity) | robustness value
+| appendix (AIPW check of U_XY, form of the time trend)
 """
 import json
 
 import numpy as np
 import polars as pl
+import xgboost as xgb
 from scipy import stats
 
 from preprocess import APPROVED, CATALOG, DAY_LEVEL, ORDER, PLOT_DATA, PROMO
@@ -143,20 +145,22 @@ def build_history(p, exits, t0):
 
 # ---------------------------------------------------------------- Level 2: 2SLS
 def add_time(df):
-    """Z, ISO year / week, weekday and calendar time t (years since 2021-01-04); keeps ISO years 2021-2022"""
+    """Z, ISO year / week, calendar month, weekday and calendar time t (years since 2021-01-04); keeps ISO years 2021-2022"""
     return (df.with_columns((pl.col("period") == "on").alias("Z"),
                             pl.col("exit_ts").dt.iso_year().alias("year"),
                             pl.col("exit_ts").dt.week().alias("week"),
+                            pl.col("exit_ts").dt.month().alias("month"),
                             pl.col("exit_ts").dt.weekday().alias("weekday"),
                             ((pl.col("exit_ts") - pl.datetime(2021, 1, 4, time_zone="UTC")).dt.total_seconds() / (365.25 * 86400)).alias("t"))
               .filter(pl.col("year").is_in([2021, 2022])))
 
 
-def controls(df, use_h=True, weekday=False, week=False):
-    """Intercept + linear t (+ weekday / week-of-year dummies) (+ H)"""
+def controls(df, use_h=True, weekday=False, week=False, month=False, year=False, poly=1):
+    """Intercept + polynomial trend in t of degree poly (+ weekday / week-of-year / calendar-month / ISO-year dummies)
+    (+ H)"""
     tc = df["t"].to_numpy().astype(float) - 1                       # centred at 2022-01-04
-    cats = (["weekday"] if weekday else []) + (["week"] if week else []) + (H_CAT if use_h else [])
-    parts_ = [np.ones((df.height, 1)), tc[:, None]]
+    cats = [c for c, on in (("weekday", weekday), ("week", week), ("month", month), ("year", year)) if on] + (H_CAT if use_h else [])
+    parts_ = [np.ones((df.height, 1))] + [tc[:, None] ** k for k in range(1, poly + 1)]
     if cats:
         parts_.append(df.select(cats).cast(pl.String).fill_null("NA").to_dummies(drop_first=True).to_numpy())
     if use_h:
@@ -318,3 +322,88 @@ def loco_benchmark(df, crit):
         rows.append({"hidden control": name, "R2_ZU %": 100 * r2_zu, "R2_YU %": 100 * r2_yu,
                      "bias factor": bf, "bias factor / critical": bf / crit})
     return pl.DataFrame(rows).sort("bias factor", descending=True)
+
+
+# ---------------------------------------------------------------- appendix
+def _xgb_fit(F, y, seed, classify):
+    """xgboost model; the number of rounds is chosen by early stopping on a random 10% of the rows"""
+    idx = np.random.default_rng(seed).permutation(len(y))
+    cut = len(y) // 10
+    kw = dict(n_estimators=2000, learning_rate=0.05, max_depth=6, subsample=0.8, tree_method="hist",
+              early_stopping_rounds=30, n_jobs=-1, random_state=seed, verbosity=0)
+    m = (xgb.XGBClassifier(eval_metric="logloss", colsample_bytree=0.8, **kw) if classify
+         else xgb.XGBRegressor(eval_metric="rmse", **kw))
+    m.fit(F[idx[cut:]], y[idx[cut:]], eval_set=[(F[idx[:cut]], y[idx[:cut]])], verbose=False)
+    return m
+
+
+def aipw(df, n_folds=5, seed=420):
+    """Cross-fitted AIPW (course 04) of the effect of X on Y, adjusting for W = (t, H) only: pi(W) = P(X=1 | W) and
+    mu(x, W) = E[Y | X=x, W] by xgboost, pi truncated to [0.001, 0.999]. Returns ATE and ETT with SEs clustered by
+    ISO year-week, and the share of pi outside [0.05, 0.95]"""
+    df = df.sort("journey_id")                                    # folds and fits must not depend on the row order
+    W = np.delete(controls(df), 0, axis=1)                        # t + H, no intercept
+    X, Y = (df[c].cast(pl.Float64).to_numpy() for c in ("X", "Y"))
+    weeks = (df["year"] * 100 + df["week"]).to_numpy()
+    n = len(Y)
+    folds = np.random.default_rng(seed).integers(0, n_folds, n)
+    pi, mu1, mu0 = np.empty(n), np.empty(n), np.empty(n)
+    for k in range(n_folds):
+        tr, te = folds != k, folds == k
+        pi[te] = _xgb_fit(W[tr], X[tr], seed + k, True).predict_proba(W[te])[:, 1]
+        m = _xgb_fit(np.column_stack([X[tr], W[tr]]), Y[tr], seed + k, True)
+        mu1[te] = m.predict_proba(np.column_stack([np.ones(te.sum()), W[te]]))[:, 1]
+        mu0[te] = m.predict_proba(np.column_stack([np.zeros(te.sum()), W[te]]))[:, 1]
+    pi = pi.clip(0.001, 0.999)
+    scores = {"ATE": mu1 - mu0 + X * (Y - mu1) / pi - (1 - X) * (Y - mu0) / (1 - pi),
+              "ETT": (X * (Y - mu0) - (1 - X) * pi / (1 - pi) * (Y - mu0)) / X.mean()}
+    out = {"n": n, "P(X=1) %": 100 * X.mean(), "raw diff": 100 * (Y[X == 1].mean() - Y[X == 0].mean())}
+    for name, sc in scores.items():
+        est = sc.mean()
+        se = np.sqrt(cluster_meat((sc - est)[:, None], weeks)[0, 0]) / n
+        out |= {name: 100 * est, f"{name} lo": 100 * (est - 1.96 * se), f"{name} hi": 100 * (est + 1.96 * se)}
+    out["pi outside [0.05, 0.95] %"] = 100 * np.mean((pi < 0.05) | (pi > 0.95))
+    return out
+
+
+def aipw_by_period(df, seed=420):
+    """aipw() for all periods, switch on and switch off; estimates in percentage points"""
+    rows = [{"sample": name, **aipw(d, seed=seed)}
+            for name, d in [("all periods", df), ("switch on", df.filter(pl.col("Z"))), ("switch off", df.filter(~pl.col("Z")))]]
+    return pl.DataFrame(rows)
+
+
+def xgb_time_iv(df, n_folds=5, seed=420):
+    """Partially linear IV with an unrestricted time trend: Y = beta X + g(t) + gamma H. H is partialled out linearly
+    (with an intercept); then E[. | t] of the residuals of Y, X and Z is fitted by xgboost, cross-fitted with whole ISO
+    weeks held out; beta = sum z~ y~ / sum z~ x~, SE clustered by ISO year-week. Returns (beta, SE, first stage)"""
+    df = df.sort("journey_id")                                    # folds and fits must not depend on the row order
+    C = np.delete(controls(df), 1, axis=1)                        # intercept + H, no t
+    Q, _ = np.linalg.qr(C)
+    R = np.column_stack([v - Q @ (Q.T @ v) for v in (df[c].cast(pl.Float64).to_numpy() for c in ("Y", "X", "Z"))])
+    t = df["t"].to_numpy().astype(float)[:, None]
+    weeks = (df["year"] * 100 + df["week"]).to_numpy()
+    _, week_id = np.unique(weeks, return_inverse=True)
+    folds = np.random.default_rng(seed).permutation(week_id.max() + 1)[week_id] % n_folds
+    for k in range(n_folds):
+        tr, te = folds != k, folds == k
+        for j in range(3):
+            R[te, j] -= _xgb_fit(t[tr], R[tr, j], seed + k, False).predict(t[te])
+    y, x, z = R.T
+    b = (z @ y) / (z @ x)
+    se = np.sqrt(cluster_meat((z * (y - b * x))[:, None], weeks)[0, 0]) / abs(z @ x)
+    return b, se, (z @ x) / (z @ z)
+
+
+def time_form_check(df, seed=420):
+    """2SLS with the main controls, the linear trend in t replaced by t + t^2, t + t^2 + t^3, linear t + calendar-month
+    dummies, linear t + ISO-year dummy, or g(t) by xgboost"""
+    rows = []
+    for name, kw in [("linear t (main)", {}), ("t + t^2", {"poly": 2}), ("t + t^2 + t^3", {"poly": 3}),
+                     ("linear t + month", {"month": True}), ("linear t + year", {"year": True})]:
+        r = tsls(df, **kw)
+        rows.append((name, *r["2SLS"], r["first stage"][0]))
+    rows.append(("xgboost g(t)", *xgb_time_iv(df, seed=seed)))
+    tab = pl.DataFrame(rows, schema=["time trend", "2SLS", "se", "first stage"], orient="row")
+    return tab.with_columns(pl.col("2SLS", "se", "first stage") * 100).with_columns(
+        (pl.col("2SLS") - 1.96 * pl.col("se")).alias("lo"), (pl.col("2SLS") + 1.96 * pl.col("se")).alias("hi"))

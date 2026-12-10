@@ -150,38 +150,41 @@ def trend_fit():
     save(fig, "trend_fit_t")
 
 
-def draw_dag(ax, nodes, edges, bidirected=(), labels=None, label_pos=None, node_size=8, fontsize=12, boxed=(), faded=0.3):
-    """Causal diagram in the style of the lecture slides: dot nodes with an italic label next to them, solid arrows
-    for directed edges, curved dashed double-headed arcs for unobserved confounding.
+def draw_dag(ax, nodes, edges, bidirected=(), labels=None, fontsize=12, boxed=(), faded=0.3):
+    """Causal diagram: each node is its italic letter, solid arrows for directed edges, curved dashed double-headed
+    arcs for unobserved confounding.
     nodes: {name: (x, y)}; edges: [(a, b)] for a -> b; bidirected: [(a, b, rad)] for a <-> b, rad = curvature
     (positive bends to the left of a -> b); labels: {name: LaTeX text}, default $name$;
-    label_pos: {name: (dx, dy)} label offset from the dot, default just below it;
-    boxed: nodes drawn inside a square (conditioned on); arrows leaving them are drawn in BLUE mixed with
+    boxed: nodes drawn inside a square (conditioned on); arrows leaving them are drawn in black mixed with
     white, keeping the share faded of the colour"""
-    labels, label_pos = labels or {}, label_pos or {}
-    s = node_size / 8                                         # arrows and line widths scale with the dots
-    light = mcolors.to_hex([faded * c + 1 - faded for c in mcolors.to_rgb(BLUE)])  # opaque, so heads don't overlap
-    box = 2.4 * node_size                                     # side of the square around a boxed node (points)
-    shrink = {n: (0.6 * box if n in boxed else 0.9 * node_size) for n in nodes}   # stop arrows before the node
+    labels = labels or {}
+    s = fontsize / 10                                         # arrows and line widths scale with the letters
+    light = mcolors.to_hex([faded * c + 1 - faded for c in mcolors.to_rgb(INK)])   # opaque, so heads don't overlap
+    box = 1.9 * fontsize                                      # side of the square around a boxed node (points)
+    shrink = {n: (0.62 * box if n in boxed else 0.85 * fontsize) for n in nodes}   # stop arrows before the letter
+    hl, hw = 3.2 * s, 1.4 * s                                 # arrowhead length and half-width (points)
     for a, b in edges:
-        ax.add_patch(FancyArrowPatch(nodes[a], nodes[b], arrowstyle=f"-|>,head_length={6 * s},head_width={3 * s}",
-                                     color=light if a in boxed else BLUE, lw=1.4 * s,
+        ax.add_patch(FancyArrowPatch(nodes[a], nodes[b], arrowstyle=f"-|>,head_length={hl},head_width={hw}",
+                                     color=light if a in boxed else INK, lw=0.6 * s,
                                      shrinkA=shrink[a], shrinkB=shrink[b], zorder=1))
     for a, b, rad in bidirected:
-        ax.add_patch(FancyArrowPatch(nodes[a], nodes[b], arrowstyle=f"<|-|>,head_length={5 * s},head_width={2.5 * s}",
-                                     connectionstyle=f"arc3,rad={rad}", color=BLUE, lw=1.2 * s, ls=(0, (3, 3)),
-                                     shrinkA=1.4 * shrink[a], shrinkB=1.4 * shrink[b], zorder=1))
+        # solid heads (no outline, so slightly larger) and a dashed arc that stops inside them, so it does not show past
+        # the tips and the dash pattern does not break the heads
+        ends = {"A": 1.25 * shrink[a], "B": 1.25 * shrink[b]}
+        style = dict(connectionstyle=f"arc3,rad={rad}", color=INK, zorder=1)
+        ax.add_patch(FancyArrowPatch(nodes[a], nodes[b], arrowstyle=f"<|-|>,head_length={1.15 * hl},head_width={1.15 * hw}",
+                                     lw=0, shrinkA=ends["A"], shrinkB=ends["B"], **style))
+        ax.add_patch(FancyArrowPatch(nodes[a], nodes[b], arrowstyle="-", lw=0.6 * s, ls=(0, (2.5, 2)), capstyle="butt",
+                                     shrinkA=ends["A"] + 0.8 * hl, shrinkB=ends["B"] + 0.8 * hl, **style))
     for name, (x, y) in nodes.items():
-        ax.plot(x, y, "o", ms=node_size, color=BLUE, zorder=2)
+        ax.text(x, y, labels.get(name, f"${name}$"), ha="center", va="center", fontsize=fontsize, color=INK, zorder=3)
         if name in boxed:
-            ax.plot(x, y, "s", ms=box, mfc="none", mec=INK, mew=1.0 * s, zorder=2)
-        dx, dy = label_pos.get(name, (0, -0.2))
-        ax.text(x + dx, y + dy, labels.get(name, f"${name}$"), ha="center", va="center", fontsize=fontsize, zorder=3)
+            ax.plot(x, y, "s", ms=box, mfc="none", mec=INK, mew=0.6 * s, zorder=2)
     ax.set_aspect("equal")
     ax.axis("off")
     xs, ys = zip(*nodes.values())
-    ax.set_xlim(min(xs) - 0.35, max(xs) + 0.35)
-    pad = 0.65 if boxed else 0.4                              # room for labels pushed out by the boxes
+    pad = 0.35 if boxed else 0.3
+    ax.set_xlim(min(xs) - pad, max(xs) + pad)
     ax.set_ylim(min(ys) - pad, max(ys) + pad)
 
 
@@ -191,12 +194,10 @@ DAG_NODES = {"Z": (0, 0), "X": (1.6, 0), "Y": (3.2, 0), "T": (1.6, 1.3), "H": (2
 DAG_EDGES = [("T", "Z"), ("Z", "X"), ("X", "Y"), ("T", "X"), ("T", "Y"), ("H", "X"), ("H", "Y")]
 
 
-def _dag(name, boxed=(), label_pos=None):
-    label_pos = label_pos or {"T": (0, 0.2), "Z": (-0.2, 0), "X": (-0.15, -0.2), "Y": (0.22, 0), "H": (0, -0.22)}
-    with plt.rc_context({"mathtext.fontset": "stix"}):        # Times-like italic labels, as on the slides
+def _dag(name, boxed=()):
+    with plt.rc_context({"mathtext.fontset": "stix"}):        # Times-like italic letters, as on the slides
         fig, ax = plt.subplots(figsize=(2.6, 2.2))
-        draw_dag(ax, DAG_NODES, DAG_EDGES, bidirected=[("X", "Y", 0.25)], node_size=6, fontsize=10,
-                 boxed=boxed, label_pos=label_pos)
+        draw_dag(ax, DAG_NODES, DAG_EDGES, bidirected=[("X", "Y", 0.35)], fontsize=12, boxed=boxed)
         save(fig, name)
 
 
@@ -207,8 +208,7 @@ def dag():
 
 def dag_given_w():
     """Same diagram with W = (T, H) conditioned on: T and H boxed, their arrows faded"""
-    _dag("dag_given_w", boxed=("T", "H"),
-         label_pos={"T": (0, 0.42), "Z": (-0.2, 0), "X": (-0.15, -0.2), "Y": (0.22, 0), "H": (0, -0.44)})
+    _dag("dag_given_w", boxed=("T", "H"))
 
 
 CHARTS = {f.__name__: f for f in [weekly_promo, reminder_delay, level1, trend_fit, dag, dag_given_w]}
