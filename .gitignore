@@ -1,0 +1,14 @@
+CLAUDE.md
+.DS_Store
+__pycache__/
+.ipynb_checkpoints/
+
+# Course materials
+*.pdf
+
+# Raw and processed data (too large for GitHub); keep event definitions and plot inputs
+data/*
+!data/event-definitions.csv
+!data/processed/
+data/processed/*
+!data/processed/plot_data/
