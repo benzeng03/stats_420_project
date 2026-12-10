@@ -1,13 +1,13 @@
 """Helper functions for stats_420_project.ipynb. The notebook keeps the design choices (windows, dates, samples)
 and passes them in; event ids come from preprocess.py.
 
-Sections: chart inputs | study design | pre-exit history H | Level 1 | Level 2 (2SLS) | Level 3 | exclusion | robustness value
+Sections: chart inputs | study design | pre-exit history H | Level 2 (2SLS) | Level 3 (effect homogeneity) | robustness value
 """
 import json
 
 import numpy as np
 import polars as pl
-from scipy.interpolate import BSpline
+from scipy import stats
 
 from preprocess import APPROVED, CATALOG, DAY_LEVEL, ORDER, PLOT_DATA, PROMO
 
@@ -65,23 +65,23 @@ def in_any(periods):
     return pl.any_horizontal([pl.col("t0").dt.date().is_between(a, b) for a, b in periods])
 
 
-def add_period_y(exits_all, on, off):
+def add_period_y(exits, on, off):
     """period (on / off / null near a switch) and Y = shipped"""
-    return exits_all.with_columns(
+    return exits.with_columns(
         pl.when(in_any(on)).then(pl.lit("on")).when(in_any(off)).then(pl.lit("off")).alias("period"),
         pl.col("shipped").alias("Y"),
     )
 
 
 # ---------------------------------------------------------------- pre-exit history H
-H_LOG = ["n_events", "n_add_cart", "n_catalogs", "days_since_approval", "journey_days"]   # entered as log(1 + x)
+H_LOG = ["n_events", "n_add_cart", "n_catalogs", "n_promos", "days_since_approval", "journey_days"]   # entered as log(1 + x)
 H_BIN = ["reached_checkout", "prequal_3rd_party"]
 H_CAT = ["exit_event", "approved_by"]
 
 
-def build_history(p, exits_all, t0):
+def build_history(p, exits, t0):
     """H for each first exit in one bucket, using only events up to the moment the customer left"""
-    left = exits_all.select("journey_id", (pl.col("t0") - pl.duration(minutes=t0)).alias("left_at")).lazy()
+    left = exits.select("journey_id", (pl.col("t0") - pl.duration(minutes=t0)).alias("left_at")).lazy()
     ev = pl.scan_parquet(p).select("journey_id", "step", "ed_id", "ts").join(left, on="journey_id", how="inner")
     activity = ~ed.is_in([PROMO, *DAY_LEVEL])
     return (
@@ -92,6 +92,7 @@ def build_history(p, exits_all, t0):
               (ed == 11).sum().alias("n_add_cart"),
               (ed == 6).any().alias("reached_checkout"),
               ed.is_in(CATALOG).sum().alias("n_catalogs"),                  # catalogs mailed / emailed
+              (ed == PROMO).sum().alias("n_promos"),                        # promotions received before leaving
               (ed == 22).any().alias("prequal_3rd_party"),                  # came through a 3rd-party pre-application
               ed.filter(ed.is_in(APPROVED)).first().alias("approved_by"),   # 12 = web, 15 = phone
               ((pl.col("left_at").first() - ts.filter(ed.is_in(APPROVED)).min()).dt.total_seconds() / 86400)
@@ -100,21 +101,6 @@ def build_history(p, exits_all, t0):
           )
           .collect()
     )
-
-
-# ---------------------------------------------------------------- Level 1
-def assoc(df, y="Y"):
-    """P(Y|X=1), P(Y|X=0), difference and day-clustered 95% CI, in percentage points"""
-    yv = pl.col(y).cast(pl.Float64)
-    p1, p0 = df.filter(pl.col("X"))[y].mean(), df.filter(~pl.col("X"))[y].mean()
-    n1, n0 = df["X"].sum(), (~df["X"]).sum()
-    # each customer's contribution to the difference (influence function), summed within day
-    by_day = (df.select(pl.col("t0").dt.date().alias("day"),
-                        pl.when(pl.col("X")).then((yv - p1) / n1).otherwise(-(yv - p0) / n0).alias("r"))
-                .group_by("day").agg(pl.col("r").sum()))
-    se = np.sqrt((by_day["r"] ** 2).sum())
-    return {"n_X1": n1, "n_X0": n0, "P(Y|X=1)": 100 * p1, "P(Y|X=0)": 100 * p0,
-            "diff": 100 * (p1 - p0), "ci_low": 100 * (p1 - p0 - 1.96 * se), "ci_high": 100 * (p1 - p0 + 1.96 * se)}
 
 
 # ---------------------------------------------------------------- Level 2: 2SLS
@@ -173,71 +159,58 @@ def tsls(df, y="Y", **kw):
         b, se = first_coef(target, fit, res, groups)
         out[name] = (b, se)
     out["F"] = (out["first stage"][0] / out["first stage"][1]) ** 2
+    out["coef"] = np.linalg.lstsq(np.column_stack([xhat, C]), Y, rcond=None)[0]   # all 2SLS coefficients: X, then controls
     return out
 
 
-def fast_iv(y, x, z, C, groups):
-    """First stage, reduced form and 2SLS (coefficient on x) with SEs clustered by groups; normal equations to save memory"""
-    W = np.column_stack([z, C])
-    xhat = W @ (np.linalg.pinv(W.T @ W) @ (W.T @ x))
-    out = {"first stage": first_coef(x, W, W, groups), "reduced form": first_coef(y, W, W, groups)}
-    out["2SLS"] = first_coef(y, np.column_stack([xhat, C]), np.column_stack([x, C]), groups)
-    return out
+def weekly_fit(df, coef):
+    """Weekly means for the trend-fit chart, main specification (default controls: intercept, t, H). coef = tsls(df)["coef"].
+    y = observed success with H removed (centred so the level is the sample's); trend = intercept + linear t;
+    x = share promoted; fit = trend + beta x"""
+    C = controls(df)
+    Y, X = (df[c].cast(pl.Float64).to_numpy() for c in ("Y", "X"))
+    beta, c_t, c_h = coef[0], coef[1:3], coef[3:]
+    h_part = C[:, 2:] @ c_h
+    return (pl.DataFrame({"week_start": df["t0"].dt.truncate("1w").dt.replace_time_zone(None),
+                          "y": Y - (h_part - h_part.mean()), "trend": C[:, :2] @ c_t + h_part.mean(), "x": X})
+              .group_by("week_start").agg(pl.col("y", "trend", "x").mean()).sort("week_start")
+              .with_columns((pl.col("trend") + beta * pl.col("x")).alias("fit")))
 
 
-def knot_spline_iv(df, degree, switch_days):
-    """2SLS with the year gap as a degree-`degree` spline in day of year, knots only at the switch dates inside the sample"""
-    doy = df["t0"].dt.ordinal_day().to_numpy().astype(float)
-    lo, hi = doy.min(), doy.max()
-    inner = sorted(d.timetuple().tm_yday for d in switch_days if lo < d.timetuple().tm_yday < hi)
-    knots = np.r_[[lo] * (degree + 1), inner, [hi] * (degree + 1)]
-    B = BSpline.design_matrix(doy, knots, degree).toarray()             # rows sum to 1, so this includes the year main effect
-    C = np.column_stack([
-        np.ones(df.height),
-        df.select(["week", "weekday"] + H_CAT).cast(pl.String).fill_null("NA").to_dummies(drop_first=True).to_numpy(),
-        df.select([pl.col(c).fill_null(0).log1p() for c in H_LOG] + [pl.col(c).cast(pl.Float64) for c in H_BIN]).to_numpy(),
-        B * (df["year"] == 2022).to_numpy()[:, None],
-    ]).astype(float)
+# ---------------------------------------------------------------- Level 3: effect homogeneity
+def subgroup_tsls(df, splits):
+    """Main 2SLS (same controls, all interacted with the subgroup) within the subgroups of each split, and a Wald test that
+    the subgroup effects are equal. splits = {split name: polars expression giving each row's subgroup label}.
+    Estimating the subgroups jointly gives the same estimates as separate tsls() runs, plus their covariance
+    (SEs clustered by ISO year-week, so subgroups sharing a week are not treated as independent).
+    Returns (table: one row per subgroup, tests: one row per split)"""
+    C = controls(df)
     Y, X, Z = (df[c].cast(pl.Float64).to_numpy() for c in ("Y", "X", "Z"))
-    return fast_iv(Y, X, Z, C, (df["year"] * 100 + df["week"]).to_numpy()), inner
-
-
-# ---------------------------------------------------------------- Level 3
-def predict_at(W, target, z):
-    """Fit target ~ [Z, controls] (W) by OLS, then predict for everyone with Z set to z"""
-    b = np.linalg.lstsq(W, target, rcond=None)[0]
-    return np.column_stack([np.full(W.shape[0], z), W[:, 1:]]) @ b
-
-
-def mix(w, late, delta):
-    """Effect on a group made of compliers (share 1 - w, effect LATE) and always- or never-takers (share w, effect delta)"""
-    return (1 - w) * late + w * delta
-
-
-# ---------------------------------------------------------------- exclusion restriction
-def later_promos(p, df, t1, other_days):
-    """Journeys of df (one bucket) with any promotion in (column t0 + t1 minutes, column t0 + other_days days]"""
-    t = df.select("journey_id", "t0").lazy()
-    return (pl.scan_parquet(p).filter(ed == PROMO).select("journey_id", "ts").join(t, on="journey_id", how="inner")
-              .filter(ts > pl.col("t0") + pl.duration(minutes=t1), ts <= pl.col("t0") + pl.duration(days=other_days))
-              .select("journey_id").unique().with_columns(pl.lit(True).alias("M_later")).collect())
-
-
-def exclusion_check(iv_m, iv_nocart, keep):
-    """Breakdown points for the exclusion restriction and the DiD-IV against the no-cart group, rows `keep`"""
-    m, mm, nc = tsls(iv_m.filter(keep)), tsls(iv_m.filter(keep), y="M_later"), tsls(iv_nocart.filter(keep))
-    (rf, se_rf), fs = m["reduced form"], m["first stage"][0]
-    (rf_nc, se_nc), fs_nc = nc["reduced form"], nc["first stage"][0]
-    d_m = mm["reduced form"][0]
-    b_did, se_did = (rf - rf_nc) / (fs - fs_nc), np.sqrt(se_rf ** 2 + se_nc ** 2) / (fs - fs_nc)
-    g0 = rf
-    lo, hi = rf - 1.96 * se_rf, rf + 1.96 * se_rf
-    g_ci = lo if lo > 0 else (hi if hi < 0 else np.nan)      # nan: the CI already includes 0
-    return {"2SLS": m["2SLS"][0], "reduced_form": rf, "first_stage": fs,
-            "gamma_for_beta_0": g0, "gamma_for_CI_to_reach_0": g_ci,
-            "switch_to_later_promo": d_m, "theta_for_beta_0": g0 / d_m, "theta_for_CI_to_reach_0": g_ci / d_m,
-            "nocart_first_stage": fs_nc, "nocart_reduced_form": rf_nc,
-            "DiD_IV": b_did, "DiD_IV_lo": b_did - 1.96 * se_did, "DiD_IV_hi": b_did + 1.96 * se_did}
+    weeks = (df["year"] * 100 + df["week"]).to_numpy()
+    rows, tests = [], []
+    for split, expr in splits.items():
+        g = df.select(expr.alias("g"))["g"]
+        labels = sorted(g.unique().to_list())
+        G = np.column_stack([(g == l).to_numpy() for l in labels]).astype(float)
+        CG = np.column_stack([C * G[:, [j]] for j in range(len(labels))])
+        D = np.column_stack([X[:, None] * G, CG])                  # X in each subgroup + subgroup-specific controls
+        W = np.column_stack([Z[:, None] * G, CG])                  # Z in each subgroup + the same controls
+        fs = np.linalg.lstsq(W, X, rcond=None)[0][: len(labels)]   # first stage in each subgroup
+        Dhat = W @ np.linalg.lstsq(W, D, rcond=None)[0]
+        A = np.linalg.pinv(Dhat.T @ Dhat)
+        b = A @ Dhat.T @ Y
+        V = A @ cluster_meat(Dhat * (Y - D @ b)[:, None], weeks) @ A
+        k = len(labels)
+        b, V = b[:k], V[:k, :k]
+        for j, l in enumerate(labels):
+            se = np.sqrt(V[j, j])
+            rows.append({"split": split, "group": str(l), "n": int(G[:, j].sum()), "first_stage": fs[j],
+                         "2SLS": b[j], "se": se, "lo": b[j] - 1.96 * se, "hi": b[j] + 1.96 * se})
+        R = np.column_stack([np.eye(k - 1), -np.ones(k - 1)])     # effects equal across subgroups
+        d = R @ b
+        chi2 = float(d @ np.linalg.solve(R @ V @ R.T, d))
+        tests.append({"split": split, "df": k - 1, "chi2": chi2, "p": float(stats.chi2.sf(chi2, k - 1))})
+    return pl.DataFrame(rows), pl.DataFrame(tests)
 
 
 # ---------------------------------------------------------------- robustness value
@@ -255,3 +228,48 @@ def partial_r2(a_res, b_res):
 def rv_of(f):
     """Robustness value for partial Cohen's f = |t| / sqrt(df)"""
     return 0.5 * (np.sqrt(f ** 4 + 4 * f ** 2) - f ** 2)
+
+
+def control_blocks(df):
+    """Controls of the main specification (excluding the intercept), one block per observed variable; same columns as controls(df)"""
+    blocks = {"t (linear trend)": df["t"].to_numpy()[:, None] - 1,
+              **{c: df.select(c).cast(pl.String).fill_null("NA").to_dummies(drop_first=True).to_numpy().astype(float) for c in H_CAT},
+              **{c: np.log1p(df[c].fill_null(0).to_numpy().astype(float))[:, None] for c in H_LOG},
+              **{c: df[c].cast(pl.Float64).to_numpy()[:, None] for c in H_BIN}}
+    assert 1 + sum(v.shape[1] for v in blocks.values()) == controls(df).shape[1]
+    return blocks
+
+
+def robustness_value(df):
+    """Reduced form Y ~ Z + controls by OLS (Frisch-Waugh) and its robustness value from the ordinary OLS t (course).
+    Returns (alpha, residual df, one-row table)"""
+    Y, Z = (df[c].cast(pl.Float64).to_numpy() for c in ("Y", "Z"))
+    W = np.column_stack([np.ones((df.height, 1)), *control_blocks(df).values()])
+    z_res, y_res = residualize(Z, W), residualize(Y, W)
+    alpha = (z_res @ y_res) / (z_res @ z_res)
+    df_resid = df.height - W.shape[1] - 1
+    se_ols = np.sqrt(((y_res - alpha * z_res) ** 2).sum() / df_resid / (z_res @ z_res))
+    t_val = alpha / se_ols
+    f = abs(t_val) / np.sqrt(df_resid)
+    f_star = 1.96 / np.sqrt(df_resid - 1)                  # f needed for the CI to reach 0
+    table = pl.DataFrame([{"t": t_val, "f": f, "RV %": 100 * rv_of(f), "RV for CI to reach 0 %": 100 * rv_of(max(f - f_star, 0)),
+                           "critical bias factor": np.sqrt(rv_of(f) ** 2 / (1 - rv_of(f)))}])
+    return alpha, df_resid, table
+
+
+def loco_benchmark(df, crit):
+    """Leave-one-confounder-out: hide each observed control block in turn; partial R^2 with Z and Y, bias factor,
+    and its ratio to the critical bias factor crit"""
+    Y, Z = (df[c].cast(pl.Float64).to_numpy() for c in ("Y", "Z"))
+    blocks = control_blocks(df)
+    one = np.ones((df.height, 1))
+    rows = []
+    for name, Wj in blocks.items():
+        W_other = np.column_stack([one] + [v for k, v in blocks.items() if k != name])
+        r2_zu = partial_r2(residualize(Z, W_other), residualize(Wj, W_other))
+        ZW = np.column_stack([Z, W_other])
+        r2_yu = partial_r2(residualize(Y, ZW), residualize(Wj, ZW))
+        bf = np.sqrt(r2_zu * r2_yu / (1 - r2_zu))
+        rows.append({"hidden control": name, "R2_ZU %": 100 * r2_zu, "R2_YU %": 100 * r2_yu,
+                     "bias factor": bf, "bias factor / critical (OLS t)": bf / crit})
+    return pl.DataFrame(rows).sort("bias factor", descending=True)
